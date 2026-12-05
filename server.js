@@ -1,131 +1,140 @@
+'use strict';
+
+// Point d'entrée du backend WinnerLife.
+//
+//   npm start                     → stockage en mémoire (développement)
+//   DATABASE_URL=postgres://… npm start → PostgreSQL (Render, Supabase, VPS)
+//
+// Les routes sont montées deux fois : sous /api (chemin officiel) et à la
+// racine, pour que les anciennes versions de l'application qui appellent
+// /wallet/... continuent de recevoir une vraie réponse au lieu d'un 404.
+
+const http = require('node:http');
 const express = require('express');
-const http = require('http');
 const { Server } = require('socket.io');
 
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
-});
+const { createStore } = require('./src/store');
+const { createApi } = require('./src/api');
+const { GameManager } = require('./src/games');
+const { createGamesApi } = require('./src/games_api');
+const { attachRealtime } = require('./src/realtime');
 
-app.use(express.json());
+// Délai de grâce après une coupure : une perte de réseau de quelques secondes
+// ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
+const DISCONNECT_GRACE_MS = Number(process.env.DISCONNECT_GRACE_MS || 30_000);
 
-// In-Memory store for demonstration (Use PostgreSQL/MongoDB in production)
-const users = new Map(); // userId -> { username, balanceGNF }
-users.set('user_123', { username: 'JoueurGuinee', balanceGNF: 50000 });
-
-// API to check balance
-app.get('/api/wallet/:userId', (req, res) => {
-  const user = users.get(req.params.userId);
-  if (!user) return res.status(404).json({ error: 'User not found' });
-  res.json({ userId: req.params.userId, balanceGNF: user.balanceGNF });
-});
-
-// API for Mobile Money Deposit (Orange Money / MTN Money Guinée)
-app.post('/api/wallet/deposit', (req, res) => {
-  const { userId, amountGNF, operator, phoneNumber } = req.body;
-  const user = users.get(userId || 'user_123');
-
-  if (!user) return res.status(404).json({ error: 'User not found' });
-  const amount = Number(amountGNF);
-  if (isNaN(amount) || amount <= 0) {
-    return res.status(400).json({ error: 'Montant invalide' });
-  }
-
-  user.balanceGNF += amount;
-  console.log(`[DEPOSIT] ${amount} GNF via ${operator} (${phoneNumber}) for user ${user.username}. New balance: ${user.balanceGNF} GNF`);
-
-  res.json({
-    success: true,
-    message: `Dépôt de ${amount.toLocaleString()} GNF réussi via ${operator}`,
-    newBalanceGNF: user.balanceGNF
-  });
-});
-
-// API for Mobile Money Withdrawal
-app.post('/api/wallet/withdraw', (req, res) => {
-  const { userId, amountGNF, phoneNumber } = req.body;
-  const user = users.get(userId || 'user_123');
-
-  if (!user) return res.status(404).json({ error: 'User not found' });
-  const amount = Number(amountGNF);
-  if (isNaN(amount) || amount <= 0 || user.balanceGNF < amount) {
-    return res.status(400).json({ error: 'Solde insuffisant ou montant invalide' });
-  }
-
-  user.balanceGNF -= amount;
-  console.log(`[WITHDRAW] ${amount} GNF to ${phoneNumber} for user ${user.username}. New balance: ${user.balanceGNF} GNF`);
-
-  res.json({
-    success: true,
-    message: `Retrait de ${amount.toLocaleString()} GNF en cours vers ${phoneNumber}`,
-    newBalanceGNF: user.balanceGNF
-  });
-});
-
-// API to register for 32-player tournament (Entry fee: 10,000 GNF)
-app.post('/api/tournament/join', (req, res) => {
-  const { userId, tournamentId } = req.body;
-  const user = users.get(userId || 'user_123');
-
-  if (!user) return res.status(404).json({ error: 'User not found' });
-
-  const ENTRY_FEE = 10000;
-  if (user.balanceGNF < ENTRY_FEE) {
-    return res.status(400).json({ error: 'Solde insuffisant (10,000 GNF requis)' });
-  }
-
-  user.balanceGNF -= ENTRY_FEE;
-  res.json({
-    success: true,
-    message: 'Inscription validée au tournoi 32 joueurs',
-    newBalanceGNF: user.balanceGNF
-  });
-});
-
-// Socket.io for Real-Time Multiplayer & RNG Casino/Races
-io.on('connection', (socket) => {
-  console.log(`Client connected: ${socket.id}`);
-
-  socket.on('join_game', ({ gameId, userId }) => {
-    socket.join(gameId);
-    io.to(gameId).emit('player_joined', { userId, message: `${userId} a rejoint la partie.` });
+/**
+ * Construit l'application sans l'écouter (utilisable dans les tests).
+ */
+async function buildServer({
+  databaseUrl = process.env.DATABASE_URL ?? null,
+  pool = null,
+  seed = true,
+  exposeCodes = process.env.SMS_DEV_MODE === '1' || !process.env.SMS_PROVIDER,
+  adminToken = process.env.ADMIN_TOKEN ?? null,
+  migrateSchema = true,
+  requireKyc =
+    process.env.KYC_REQUIRED === '1' ||
+    (process.env.KYC_REQUIRED !== '0' && process.env.NODE_ENV === 'production'),
+} = {}) {
+  const { store, kind } = await createStore({
+    databaseUrl,
+    pool,
+    seed,
+    migrateSchema,
+    requireKyc,
   });
 
-  socket.on('player_move', ({ gameId, moveData }) => {
-    socket.to(gameId).emit('opponent_move', moveData);
+  const app = express();
+  // Les pièces KYC peuvent être des photos volumineuses : limite dédiée,
+  // appliquée avant le parseur JSON global (32 Ko) qui les rejetterait.
+  app.use(['/api/kyc', '/kyc'], express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '32kb' }));
+
+  const api = createApi({ store, adminToken, exposeCodes });
+  app.use('/api', api);
+  app.use('/', api);
+
+  // Les parties sont arbitrées par le serveur : le client propose un chemin
+  // de coup, le serveur décide s'il est légal et qui a gagné.
+  const games = new GameManager({
+    perMoveMs: Number(process.env.MOVE_TIME_MS || 60_000),
+    persist: (state) => store.recordGame(state),
   });
 
-  socket.on('place_bet', ({ userId, gameType, stakeGNF, selection }) => {
-    const user = users.get(userId || 'user_123');
-    if (!user || user.balanceGNF < stakeGNF) {
-      socket.emit('bet_result', { success: false, error: 'Solde insuffisant' });
-      return;
+  // Reprise après redémarrage : les parties non terminées sont rechargées
+  // depuis la base avec une horloge neuve. Sans cela, un redéploiement Render
+  // effacerait toutes les parties en cours.
+  try {
+    const active = await store.listActiveGames();
+    let restored = 0;
+    for (const saved of active) {
+      if (games.restore(saved)) restored += 1;
     }
+    if (restored > 0) {
+      console.log(`[games] ${restored} partie(s) reprise(s) après redémarrage.`);
+    }
+  } catch (error) {
+    // La reprise ne doit jamais empêcher le serveur de démarrer.
+    console.error('[games] reprise impossible :', error);
+  }
 
-    user.balanceGNF -= stakeGNF;
-    const isWin = Math.random() < 0.35;
-    const multiplier = gameType === 'roulette' ? 2 : (gameType === 'race' ? 5 : 3);
-    const winAmount = isWin ? stakeGNF * multiplier : 0;
-    user.balanceGNF += winAmount;
+  const gamesApi = createGamesApi({ games, store });
+  app.use('/api', gamesApi);
+  app.use('/', gamesApi);
 
-    socket.emit('bet_result', {
-      success: true,
-      isWin,
-      winAmount,
-      newBalanceGNF: user.balanceGNF
-    });
+  app.use((req, res) => {
+    res.status(404).json({ success: false, error: 'Route inconnue', code: 'not_found' });
   });
 
-  socket.on('disconnect', () => {
-    console.log(`Client disconnected: ${socket.id}`);
+  const server = http.createServer(app);
+  const io = new Server(server, {
+    cors: {
+      origin: '*',
+      methods: ['GET', 'POST'],
+    },
   });
-});
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  console.log(`WinnerLife Guinée Authoritative Backend running on port ${PORT}`);
-});
+  // Chaque action de jeu exige un joueur authentifié. Le jeton est vérifié à
+  // la connexion ; l'identifiant envoyé par le client n'est jamais cru.
+  const realtime = attachRealtime({
+    io,
+    games,
+    store,
+    disconnectGraceMs: DISCONNECT_GRACE_MS,
+  });
+
+  server.on('close', () => {
+    realtime.dispose();
+    games.dispose();
+  });
+
+  return { app, server, io, store, games, kind };
+}
+
+async function start() {
+  const built = await buildServer();
+  const port = Number(process.env.PORT || 3000);
+
+  if (built.kind === 'memory') {
+    console.warn(
+      '[DB] Aucune DATABASE_URL : stockage EN MÉMOIRE. ' +
+        'Tout est perdu au redémarrage — à ne jamais utiliser pour un tournoi réel.',
+    );
+  } else {
+    console.log('[DB] PostgreSQL connecté, schéma appliqué.');
+  }
+
+  await new Promise((resolve) => built.server.listen(port, resolve));
+  console.log(`WinnerLife backend à l'écoute sur le port ${port} (${built.kind})`);
+  return built;
+}
+
+if (require.main === module) {
+  start().catch((error) => {
+    console.error('Démarrage impossible :', error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { buildServer, start };
