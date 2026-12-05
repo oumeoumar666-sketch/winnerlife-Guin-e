@@ -1,0 +1,1762 @@
+'use strict';
+
+// Couche de données de WinnerLife.
+//
+// Deux implémentations derrière exactement la même interface :
+//   - PostgresStore : la vraie base (Render Postgres, Supabase, VPS…).
+//   - MemoryStore   : repli en mémoire, pour développer et tester sans base.
+//
+// Toute la logique d'argent est ici et nulle part ailleurs : le solde est un
+// cache, le journal `transactions` est la vérité comptable, et chaque débit
+// ou crédit passe par une transaction SQL (ou une opération atomique en
+// mémoire) pour qu'un plantage ne laisse jamais un solde faux.
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+
+/** Erreur métier, convertie en réponse HTTP par la couche API. */
+class ApiError extends Error {
+  constructor(code, message, httpStatus = 400) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+const PHONE_RE = /^\+?[0-9]{6,20}$/;
+
+/** Normalise un numéro guinéen (+224 62X XX XX XX → 22462XXXXXX). */
+function normalizePhone(raw) {
+  const cleaned = String(raw ?? '').replace(/[\s.\-()]/g, '');
+  const withPrefix = cleaned.startsWith('+224') ? cleaned.slice(4) : cleaned;
+  const digits = withPrefix.replace(/^0+/, '');
+  if (!/^[0-9]{6,15}$/.test(digits)) {
+    throw new ApiError('invalid_phone', 'Numéro de téléphone invalide');
+  }
+  return `+224${digits}`;
+}
+
+/** Valide un montant en GNF (entier strict, jamais de flottant). */
+function toGnf(value, { min = 1, max = 100000000 } = {}) {
+  const amount = Number(value);
+  if (!Number.isInteger(amount) || amount < min || amount > max) {
+    throw new ApiError('invalid_amount', 'Montant invalide');
+  }
+  return amount;
+}
+
+function newId(prefix) {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+/** Clé d'idempotence obligatoire pour tout pari (jamais de double débit). */
+function normalizeIdempotencyKey(value) {
+  const key = typeof value === 'string' ? value.trim() : '';
+  if (!key || key.length > 128) {
+    throw new ApiError(
+      'idempotency_required',
+      'Clé d’idempotence requise pour enregistrer le pari',
+    );
+  }
+  return key;
+}
+
+function hashCode(phone, code) {
+  return crypto.createHash('sha256').update(`${phone}:${code}`).digest('hex');
+}
+
+const CODE_TTL_MS = 5 * 60 * 1000;
+const CODE_COOLDOWN_MS = 60 * 1000;
+
+function displayNameFor(phone) {
+  return `Joueur ${phone.slice(-4)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Validation des dossiers KYC
+// ---------------------------------------------------------------------------
+
+const KYC_ID_TYPES = new Set([
+  'national_id',
+  'passport',
+  'driving_license',
+  'consular_card',
+]);
+
+const KYC_DOCUMENT_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+
+const KYC_MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+
+/** Vérifie la signature réelle du fichier, pas seulement le type annoncé. */
+function sniffDocumentMime(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buffer.length >= 8 &&
+    buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  ) {
+    return 'image/png';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (buffer.length >= 5 && buffer.toString('ascii', 0, 5) === '%PDF-') {
+    return 'application/pdf';
+  }
+  return null;
+}
+
+function validateBirthDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value ?? '').trim());
+  if (!match) {
+    throw new ApiError('invalid_birth_date', 'Date de naissance invalide (AAAA-MM-JJ)');
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    throw new ApiError('invalid_birth_date', 'Date de naissance invalide');
+  }
+  const now = new Date();
+  let age = now.getUTCFullYear() - year;
+  if (
+    now.getUTCMonth() < month - 1 ||
+    (now.getUTCMonth() === month - 1 && now.getUTCDate() < day)
+  ) {
+    age -= 1;
+  }
+  if (age < 18) {
+    throw new ApiError('kyc_underage', 'Vous devez avoir au moins 18 ans');
+  }
+  if (age > 120) {
+    throw new ApiError('invalid_birth_date', 'Date de naissance invalide');
+  }
+  return `${match[1]}-${match[2]}-${match[3]}`;
+}
+
+/**
+ * Valide et normalise un dossier KYC. Le numéro de pièce n'est jamais
+ * conservé en clair : seule son empreinte SHA-256 et ses 4 derniers
+ * caractères sont stockés, assez pour un contrôle et un recoupement.
+ */
+function validateKycInput(input = {}) {
+  const fullName = String(input.fullName ?? '').trim().replace(/\s+/g, ' ');
+  if (
+    fullName.length < 3 ||
+    fullName.length > 120 ||
+    !/^[\p{L}][\p{L}\s'’.-]*$/u.test(fullName)
+  ) {
+    throw new ApiError('invalid_full_name', 'Nom et prénom(s) invalides');
+  }
+
+  const dateOfBirth = validateBirthDate(input.dateOfBirth);
+
+  const idType = String(input.idType ?? '').trim();
+  if (!KYC_ID_TYPES.has(idType)) {
+    throw new ApiError('invalid_id_type', 'Type de pièce d\'identité invalide');
+  }
+
+  const idNumber = String(input.idNumber ?? '').trim();
+  if (idNumber.length < 4 || idNumber.length > 40 || !/^[A-Za-z0-9/ -]+$/.test(idNumber)) {
+    throw new ApiError('invalid_id_number', 'Numéro de pièce invalide');
+  }
+  const compactIdNumber = idNumber.replace(/[\s-]/g, '').toUpperCase();
+
+  const rawDocument = String(input.documentBase64 ?? '').replace(
+    /^data:[^;]+;base64,/,
+    '',
+  ).replace(/\s/g, '');
+  if (
+    rawDocument.length < 16 ||
+    rawDocument.length > Math.ceil((KYC_MAX_DOCUMENT_BYTES * 4) / 3) + 4 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(rawDocument)
+  ) {
+    throw new ApiError(
+      'invalid_document',
+      'Pièce justificative manquante ou trop volumineuse (4 Mo maximum)',
+    );
+  }
+  const document = Buffer.from(rawDocument, 'base64');
+  if (document.length < 100 || document.length > KYC_MAX_DOCUMENT_BYTES) {
+    throw new ApiError(
+      'invalid_document',
+      'Pièce justificative vide ou trop volumineuse (4 Mo maximum)',
+    );
+  }
+  const documentMimeType = sniffDocumentMime(document);
+  if (
+    !documentMimeType ||
+    !KYC_DOCUMENT_MIME_TYPES.has(documentMimeType) ||
+    (input.documentMimeType && input.documentMimeType !== documentMimeType)
+  ) {
+    throw new ApiError(
+      'invalid_document_type',
+      'Format accepté : photo JPEG, PNG, WebP ou PDF',
+    );
+  }
+
+  return {
+    fullName,
+    dateOfBirth,
+    idType,
+    idNumberHash: crypto.createHash('sha256').update(compactIdNumber).digest('hex'),
+    idNumberLast4: compactIdNumber.slice(-4),
+    documentMimeType,
+    documentBase64: document.toString('base64'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Implémentation mémoire
+// ---------------------------------------------------------------------------
+
+class MemoryStore {
+  constructor({ seed = true, clock = () => Date.now(), requireKyc = false } = {}) {
+    this.clock = clock;
+    this.requireKyc = requireKyc;
+    this.users = new Map();
+    this.usersByPhone = new Map();
+    this.wallets = new Map();
+    this.transactions = new Map();
+    this.casinoBets = new Map();
+    this.tournaments = new Map();
+    this.entries = new Map();
+    this.games = new Map();
+    this.kycSubmissions = new Map();
+    this.loginCodes = new Map();
+    if (seed) this._seedTournament();
+  }
+
+  _seedTournament() {
+    this.tournaments.set('dames_tournoi_1', {
+      id: 'dames_tournoi_1',
+      name: 'Dames 10×10 — Tournoi Pro',
+      game: 'draughts10',
+      format: 'swiss',
+      entryFeeGnf: 10000,
+      maxPlayers: 32,
+      rounds: 5,
+      moveTimeMs: 60000,
+      status: 'open',
+      prizePoolGnf: 0,
+      startsAt: null,
+      createdAt: new Date(this.clock()),
+    });
+  }
+
+  _requireUser(userId) {
+    const user = this.users.get(userId);
+    if (!user) throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+    return user;
+  }
+
+  _getOrCreateUser(phone) {
+    const existingId = this.usersByPhone.get(phone);
+    if (existingId) return this.users.get(existingId);
+    const user = {
+      id: newId('user'),
+      phone,
+      displayName: displayNameFor(phone),
+      authToken: null,
+      createdAt: new Date(this.clock()),
+    };
+    this.users.set(user.id, user);
+    this.usersByPhone.set(phone, user.id);
+    this.wallets.set(user.id, 0);
+    return user;
+  }
+
+  _findTransactionByKey(userId, key) {
+    if (!key) return null;
+    for (const tx of this.transactions.values()) {
+      if (tx.userId === userId && tx.idempotencyKey === key) return tx;
+    }
+    return null;
+  }
+
+  async requestLoginCode(phoneRaw) {
+    const phone = normalizePhone(phoneRaw);
+    const last = this.loginCodes.get(phone);
+    if (last && this.clock() - last.createdAt.getTime() < CODE_COOLDOWN_MS) {
+      throw new ApiError(
+        'too_many_requests',
+        'Un code a déjà été envoyé, patientez une minute',
+        429,
+      );
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    this.loginCodes.set(phone, {
+      codeHash: hashCode(phone, code),
+      expiresAt: new Date(this.clock() + CODE_TTL_MS),
+      createdAt: new Date(this.clock()),
+      consumed: false,
+    });
+    return { phone, code };
+  }
+
+  async verifyLoginCode(phoneRaw, code) {
+    const phone = normalizePhone(phoneRaw);
+    const record = this.loginCodes.get(phone);
+    const now = this.clock();
+    if (
+      !record ||
+      record.consumed ||
+      record.expiresAt.getTime() <= now ||
+      record.codeHash !== hashCode(phone, String(code ?? '').trim())
+    ) {
+      throw new ApiError('invalid_code', 'Code incorrect ou expiré', 401);
+    }
+    record.consumed = true;
+    const user = this._getOrCreateUser(phone);
+    user.authToken = crypto.randomBytes(32).toString('hex');
+    return {
+      userId: user.id,
+      token: user.authToken,
+      displayName: user.displayName,
+      balanceGNF: this.wallets.get(user.id),
+    };
+  }
+
+  async findUserByToken(token) {
+    if (!token) return null;
+    for (const user of this.users.values()) {
+      if (user.authToken === token) {
+        return {
+          id: user.id,
+          phone: user.phone,
+          displayName: user.displayName,
+          balanceGNF: this.wallets.get(user.id) ?? 0,
+          kycStatus: this._latestKyc(user.id)?.status ?? 'not_submitted',
+        };
+      }
+    }
+    return null;
+  }
+
+  async getWallet(userId) {
+    this._requireUser(userId);
+    return this.wallets.get(userId) ?? 0;
+  }
+
+  async listTransactions(userId, { limit = 50 } = {}) {
+    this._requireUser(userId);
+    return [...this.transactions.values()]
+      .filter((tx) => tx.userId === userId)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+  }
+
+  /**
+   * Enregistre un pari de casino de façon atomique : débit de la mise, crédit
+   * du gain et journal comptable en une seule opération. La clé d'idempotence
+   * empêche qu'un retry réseau débite deux fois.
+   */
+  async placeCasinoBet({
+    userId,
+    amountGNF,
+    payoutGNF,
+    game,
+    details,
+    idempotencyKey,
+  }) {
+    const stakeGNF = toGnf(amountGNF);
+    const payout = Number(payoutGNF);
+    if (!Number.isSafeInteger(payout) || payout < 0) {
+      throw new ApiError('invalid_payout', 'Gain invalide');
+    }
+    const key = normalizeIdempotencyKey(idempotencyKey);
+    const gameCode = String(game ?? '').trim();
+    if (!gameCode) throw new ApiError('invalid_game', 'Jeu inconnu');
+    this._requireUser(userId);
+
+    const existing = this.casinoBets.get(`${userId}:${key}`);
+    if (existing) {
+      return {
+        bet: existing,
+        transaction: this.transactions.get(existing.transactionId),
+        balanceGNF: existing.balanceAfterGNF,
+        duplicated: true,
+      };
+    }
+
+    const balance = this.wallets.get(userId) ?? 0;
+    if (balance < stakeGNF) {
+      throw new ApiError('insufficient_funds', 'Solde insuffisant');
+    }
+
+    const netGNF = payout - stakeGNF;
+    const balanceAfterGNF = balance + netGNF;
+    this.wallets.set(userId, balanceAfterGNF);
+
+    const now = new Date(this.clock());
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'casino_bet',
+      amountGNF: netGNF,
+      status: 'completed',
+      operator: null,
+      phoneNumber: null,
+      reference: gameCode,
+      idempotencyKey: key,
+      createdAt: now,
+      settledAt: now,
+    };
+    this.transactions.set(transaction.id, transaction);
+
+    const bet = {
+      id: newId('bet'),
+      userId,
+      game: gameCode,
+      stakeGNF,
+      payoutGNF: payout,
+      netGNF,
+      balanceAfterGNF,
+      details: JSON.parse(JSON.stringify(details ?? {})),
+      transactionId: transaction.id,
+      idempotencyKey: key,
+      createdAt: now,
+    };
+    this.casinoBets.set(`${userId}:${key}`, bet);
+    return { bet, transaction, balanceGNF: balanceAfterGNF, duplicated: false };
+  }
+
+  async createDeposit({ userId, amountGNF, operator, phoneNumber, idempotencyKey }) {
+    const amount = toGnf(amountGNF);
+    this._requireUser(userId);
+    const duplicate = this._findTransactionByKey(userId, idempotencyKey);
+    if (duplicate) {
+      return { transaction: duplicate, balanceGNF: this.wallets.get(userId), duplicated: true };
+    }
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'deposit',
+      amountGNF: amount,
+      status: 'pending',
+      operator: operator ?? null,
+      phoneNumber: phoneNumber ?? null,
+      reference: null,
+      idempotencyKey: idempotencyKey ?? null,
+      createdAt: new Date(this.clock()),
+      settledAt: null,
+    };
+    this.transactions.set(transaction.id, transaction);
+    return { transaction, balanceGNF: this.wallets.get(userId), duplicated: false };
+  }
+
+  async createWithdrawal({ userId, amountGNF, phoneNumber, idempotencyKey }) {
+    const amount = toGnf(amountGNF);
+    this._requireUser(userId);
+    const duplicate = this._findTransactionByKey(userId, idempotencyKey);
+    if (duplicate) {
+      return { transaction: duplicate, balanceGNF: this.wallets.get(userId), duplicated: true };
+    }
+    if (this.requireKyc && this._latestKyc(userId)?.status !== 'verified') {
+      throw new ApiError(
+        'kyc_required',
+        'Vérifiez votre identité (KYC) avant de demander un retrait',
+        403,
+      );
+    }
+    const balance = this.wallets.get(userId) ?? 0;
+    if (balance < amount) {
+      throw new ApiError('insufficient_funds', 'Solde insuffisant');
+    }
+    // Les fonds sont retenus immédiatement : ils ne peuvent pas être joués
+    // pendant que le retrait est en attente de validation.
+    this.wallets.set(userId, balance - amount);
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'withdrawal',
+      amountGNF: -amount,
+      status: 'pending',
+      operator: null,
+      phoneNumber: phoneNumber ?? null,
+      reference: null,
+      idempotencyKey: idempotencyKey ?? null,
+      createdAt: new Date(this.clock()),
+      settledAt: null,
+    };
+    this.transactions.set(transaction.id, transaction);
+    return { transaction, balanceGNF: this.wallets.get(userId), duplicated: false };
+  }
+
+  async confirmTransaction(transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (!transaction) throw new ApiError('transaction_not_found', 'Opération inconnue', 404);
+    if (transaction.status !== 'pending') {
+      throw new ApiError('invalid_state', 'Opération déjà traitée', 409);
+    }
+    if (transaction.amountGNF > 0) {
+      this.wallets.set(transaction.userId, (this.wallets.get(transaction.userId) ?? 0) + transaction.amountGNF);
+    }
+    transaction.status = 'completed';
+    transaction.settledAt = new Date(this.clock());
+    return { transaction, balanceGNF: this.wallets.get(transaction.userId) };
+  }
+
+  async cancelTransaction(transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (!transaction) throw new ApiError('transaction_not_found', 'Opération inconnue', 404);
+    if (transaction.status !== 'pending') {
+      throw new ApiError('invalid_state', 'Opération déjà traitée', 409);
+    }
+    // Un retrait annulé rend les fonds retenus.
+    if (transaction.amountGNF < 0) {
+      this.wallets.set(transaction.userId, (this.wallets.get(transaction.userId) ?? 0) - transaction.amountGNF);
+    }
+    transaction.status = 'cancelled';
+    transaction.settledAt = new Date(this.clock());
+    return { transaction, balanceGNF: this.wallets.get(transaction.userId) };
+  }
+
+  // --- KYC ---------------------------------------------------------------
+
+  _latestKyc(userId) {
+    let latest = null;
+    for (const submission of this.kycSubmissions.values()) {
+      if (submission.userId !== userId) continue;
+      if (!latest || submission.submittedAt >= latest.submittedAt) {
+        latest = submission;
+      }
+    }
+    return latest;
+  }
+
+  async getKycStatus(userId) {
+    this._requireUser(userId);
+    return this._latestKyc(userId)?.status ?? 'not_submitted';
+  }
+
+  async getKycSubmission(userId) {
+    this._requireUser(userId);
+    return this._latestKyc(userId);
+  }
+
+  async submitKyc({ userId, ...input }) {
+    this._requireUser(userId);
+    const current = this._latestKyc(userId);
+    if (current?.status === 'pending') {
+      throw new ApiError(
+        'kyc_pending',
+        'Votre dossier est déjà en cours de vérification',
+        409,
+      );
+    }
+    if (current?.status === 'verified') {
+      throw new ApiError(
+        'kyc_already_verified',
+        'Votre identité est déjà vérifiée',
+        409,
+      );
+    }
+    const validated = validateKycInput(input);
+    const submission = {
+      id: newId('kyc'),
+      userId,
+      ...validated,
+      status: 'pending',
+      rejectionReason: null,
+      submittedAt: new Date(this.clock()),
+      reviewedAt: null,
+    };
+    this.kycSubmissions.set(submission.id, submission);
+    return submission;
+  }
+
+  async listKycSubmissions({ status = null, limit = 100 } = {}) {
+    return [...this.kycSubmissions.values()]
+      .filter((submission) => !status || submission.status === status)
+      .sort((a, b) => a.submittedAt - b.submittedAt)
+      .slice(0, Math.max(1, Math.min(Number(limit) || 100, 200)));
+  }
+
+  async getKycDocument(submissionId) {
+    const submission = this.kycSubmissions.get(submissionId);
+    if (!submission) {
+      throw new ApiError('kyc_not_found', 'Dossier KYC inconnu', 404);
+    }
+    return {
+      mimeType: submission.documentMimeType,
+      data: Buffer.from(submission.documentBase64, 'base64'),
+    };
+  }
+
+  async reviewKyc(submissionId, { decision, reason = null } = {}) {
+    if (decision !== 'verified' && decision !== 'rejected') {
+      throw new ApiError('invalid_decision', 'Décision invalide');
+    }
+    const submission = this.kycSubmissions.get(submissionId);
+    if (!submission) {
+      throw new ApiError('kyc_not_found', 'Dossier KYC inconnu', 404);
+    }
+    if (submission.status !== 'pending') {
+      throw new ApiError('kyc_already_reviewed', 'Dossier déjà traité', 409);
+    }
+    if (decision === 'rejected' && !String(reason ?? '').trim()) {
+      throw new ApiError('missing_reason', 'Motif de refus obligatoire');
+    }
+    submission.status = decision;
+    submission.rejectionReason =
+      decision === 'rejected' ? String(reason).trim().slice(0, 500) : null;
+    submission.reviewedAt = new Date(this.clock());
+    return submission;
+  }
+
+  // --- Classement et statistiques ---------------------------------------
+
+  _playerStatsFor(userId) {
+    const user = this.users.get(userId);
+    let wins = 0;
+    let draws = 0;
+    let losses = 0;
+    let games = 0;
+    for (const game of this.games.values()) {
+      if (!game.finishedAt) continue;
+      if (game.whiteUserId !== userId && game.blackUserId !== userId) continue;
+      games += 1;
+      if (game.resultStatus === 'draw') {
+        draws += 1;
+        continue;
+      }
+      const side = game.whiteUserId === userId ? 'white' : 'black';
+      if (game.winner === side) wins += 1;
+      else losses += 1;
+    }
+    return {
+      userId,
+      displayName: user?.displayName ?? 'Joueur',
+      games,
+      wins,
+      draws,
+      losses,
+      points: wins * 3 + draws,
+    };
+  }
+
+  async getPlayerStats(userId) {
+    this._requireUser(userId);
+    return this._playerStatsFor(userId);
+  }
+
+  async listLeaderboard({ limit = 20 } = {}) {
+    const rows = [...this.users.keys()]
+      .map((userId) => this._playerStatsFor(userId))
+      .filter((row) => row.games > 0)
+      .sort(
+        (a, b) =>
+          b.points - a.points ||
+          b.wins - a.wins ||
+          a.games - b.games ||
+          a.displayName.localeCompare(b.displayName),
+      )
+      .slice(0, Math.max(1, Math.min(Number(limit) || 20, 200)))
+      .map((row, index) => ({ ...row, rank: index + 1 }));
+    return rows;
+  }
+
+  async listTournaments() {
+    return [...this.tournaments.values()]
+      .map((t) => ({ ...t, players: this._countEntries(t.id) }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  /**
+   * Archive une partie terminée. L'écriture est un `upsert` : rejouer la même
+   * archive ne crée pas de doublon.
+   */
+  async recordGame(state) {
+    const game = {
+      id: state.gameId,
+      game: state.gameType ?? 'draughts10',
+      whiteUserId: state.players?.white ?? null,
+      blackUserId: state.players?.black ?? null,
+      resultStatus: state.result?.status ?? 'playing',
+      resultReason: state.result?.reason ?? 'none',
+      winner: state.result?.winner ?? null,
+      moveCount: state.result?.moveCount ?? state.moveCount ?? 0,
+      startedAt: state.startedAt ?? null,
+      finishedAt: state.finishedAt ?? null,
+      state,
+      createdAt: state.createdAt ?? this.clock(),
+    };
+    this.games.set(game.id, game);
+    return game;
+  }
+
+  /** Supprime une partie jamais jouée (en attente annulée ou expirée). */
+  async deleteGame(gameId) {
+    return this.games.delete(String(gameId));
+  }
+
+  async listGames(userId, { limit = 20 } = {}) {
+    return [...this.games.values()]
+      .filter(
+        (game) =>
+          game.finishedAt &&
+          (game.whiteUserId === userId || game.blackUserId === userId),
+      )
+      .sort((a, b) => (b.finishedAt ?? b.createdAt) - (a.finishedAt ?? a.createdAt))
+      .slice(0, limit)
+      .map((game) => ({
+        ...game,
+        whiteName: this.users.get(game.whiteUserId)?.displayName ?? null,
+        blackName: this.users.get(game.blackUserId)?.displayName ?? null,
+      }));
+  }
+
+  /**
+   * Parties encore actives (non terminées). Au démarrage, elles sont
+   * rechargées dans le gestionnaire de jeu pour survivre à un redémarrage.
+   */
+  async listActiveGames() {
+    return [...this.games.values()]
+      .filter((game) => !game.finishedAt)
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  async getGame(gameId) {
+    const game = this.games.get(gameId);
+    if (!game) throw new ApiError('game_not_found', 'Partie inconnue', 404);
+    return game;
+  }
+
+  _countEntries(tournamentId) {
+    let count = 0;
+    for (const key of this.entries.keys()) {
+      if (key.startsWith(`${tournamentId}|`)) count += 1;
+    }
+    return count;
+  }
+
+  async getTournament(tournamentId) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    return { ...tournament, players: this._countEntries(tournamentId) };
+  }
+
+  async joinTournament({ userId, tournamentId, idempotencyKey }) {
+    this._requireUser(userId);
+    const duplicate = this._findTransactionByKey(userId, idempotencyKey);
+    if (duplicate) {
+      return {
+        tournament: await this.getTournament(tournamentId),
+        transaction: duplicate,
+        balanceGNF: this.wallets.get(userId),
+        duplicated: true,
+      };
+    }
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    if (tournament.status !== 'open') {
+      throw new ApiError('tournament_closed', 'Les inscriptions sont fermées', 409);
+    }
+    const entryKey = `${tournamentId}|${userId}`;
+    if (this.entries.has(entryKey)) {
+      throw new ApiError('already_joined', 'Vous êtes déjà inscrit à ce tournoi', 409);
+    }
+    if (this._countEntries(tournamentId) >= tournament.maxPlayers) {
+      throw new ApiError('tournament_full', 'Le tournoi est complet', 409);
+    }
+    const balance = this.wallets.get(userId) ?? 0;
+    if (balance < tournament.entryFeeGnf) {
+      throw new ApiError(
+        'insufficient_funds',
+        `Solde insuffisant (${tournament.entryFeeGnf} GNF requis)`,
+      );
+    }
+
+    this.wallets.set(userId, balance - tournament.entryFeeGnf);
+    tournament.prizePoolGnf += tournament.entryFeeGnf;
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'entry_fee',
+      amountGNF: -tournament.entryFeeGnf,
+      status: 'completed',
+      operator: null,
+      phoneNumber: null,
+      reference: tournamentId,
+      idempotencyKey: idempotencyKey ?? null,
+      createdAt: new Date(this.clock()),
+      settledAt: new Date(this.clock()),
+    };
+    this.transactions.set(transaction.id, transaction);
+    this.entries.set(entryKey, {
+      id: newId('entry'),
+      tournamentId,
+      userId,
+      paidTransactionId: transaction.id,
+      createdAt: new Date(this.clock()),
+    });
+
+    return {
+      tournament: await this.getTournament(tournamentId),
+      transaction,
+      balanceGNF: this.wallets.get(userId),
+      duplicated: false,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Implémentation PostgreSQL
+// ---------------------------------------------------------------------------
+
+async function withTransaction(pool, work) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Le rollback peut échouer si la connexion est morte : on remonte
+      // l'erreur d'origine, plus utile.
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+class PostgresStore {
+  constructor(pool, { requireKyc = false } = {}) {
+    this.pool = pool;
+    this.requireKyc = requireKyc;
+  }
+
+  _mapTournament(row, players) {
+    return {
+      id: row.id,
+      name: row.name,
+      game: row.game,
+      format: row.format,
+      entryFeeGnf: Number(row.entry_fee_gnf),
+      maxPlayers: row.max_players,
+      rounds: row.rounds,
+      moveTimeMs: row.move_time_ms,
+      status: row.status,
+      prizePoolGnf: Number(row.prize_pool_gnf),
+      startsAt: row.starts_at,
+      createdAt: row.created_at,
+      players,
+    };
+  }
+
+  async requestLoginCode(phoneRaw) {
+    const phone = normalizePhone(phoneRaw);
+    const last = await this.pool.query(
+      'select created_at from login_codes where phone = $1 order by created_at desc limit 1',
+      [phone],
+    );
+    if (last.rowCount && Date.now() - new Date(last.rows[0].created_at).getTime() < CODE_COOLDOWN_MS) {
+      throw new ApiError('too_many_requests', 'Un code a déjà été envoyé, patientez une minute', 429);
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await this.pool.query(
+      'insert into login_codes (id, phone, code_hash, expires_at) values ($1, $2, $3, $4)',
+      [newId('code'), phone, hashCode(phone, code), new Date(Date.now() + CODE_TTL_MS)],
+    );
+    return { phone, code };
+  }
+
+  async verifyLoginCode(phoneRaw, code) {
+    const phone = normalizePhone(phoneRaw);
+    const match = await this.pool.query(
+      `select id from login_codes
+        where phone = $1 and code_hash = $2
+          and consumed_at is null and expires_at > now()
+        order by created_at desc limit 1`,
+      [phone, hashCode(phone, String(code ?? '').trim())],
+    );
+    if (!match.rowCount) {
+      throw new ApiError('invalid_code', 'Code incorrect ou expiré', 401);
+    }
+    await this.pool.query('update login_codes set consumed_at = now() where id = $1', [
+      match.rows[0].id,
+    ]);
+
+    return withTransaction(this.pool, async (client) => {
+      const existing = await client.query('select * from users where phone = $1', [phone]);
+      let user = existing.rows[0];
+      if (!user) {
+        const id = newId('user');
+        await client.query(
+          'insert into users (id, phone, display_name) values ($1, $2, $3)',
+          [id, phone, displayNameFor(phone)],
+        );
+        await client.query('insert into wallets (user_id, balance_gnf) values ($1, 0)', [id]);
+        const created = await client.query('select * from users where id = $1', [id]);
+        user = created.rows[0];
+      }
+      const token = crypto.randomBytes(32).toString('hex');
+      await client.query('update users set auth_token = $1 where id = $2', [token, user.id]);
+      const wallet = await client.query('select balance_gnf from wallets where user_id = $1', [
+        user.id,
+      ]);
+      return {
+        userId: user.id,
+        token,
+        displayName: user.display_name,
+        balanceGNF: Number(wallet.rows[0]?.balance_gnf ?? 0),
+      };
+    });
+  }
+
+  async findUserByToken(token) {
+    if (!token) return null;
+    const result = await this.pool.query(
+      `select u.id, u.phone, u.display_name, w.balance_gnf
+         from users u join wallets w on w.user_id = u.id
+        where u.auth_token = $1`,
+      [token],
+    );
+    if (!result.rowCount) return null;
+    const row = result.rows[0];
+    // Requête séparée plutôt qu'une sous-requête corrélée : compatible avec
+    // PostgreSQL comme avec pg-mem, et l'index (user_id, submitted_at) suffit.
+    const kyc = await this.pool.query(
+      `select status from kyc_submissions
+        where user_id = $1
+        order by submitted_at desc
+        limit 1`,
+      [row.id],
+    );
+    return {
+      id: row.id,
+      phone: row.phone,
+      displayName: row.display_name,
+      balanceGNF: Number(row.balance_gnf),
+      kycStatus: kyc.rows[0]?.status ?? 'not_submitted',
+    };
+  }
+
+  async getWallet(userId) {
+    const result = await this.pool.query('select balance_gnf from wallets where user_id = $1', [
+      userId,
+    ]);
+    if (!result.rowCount) throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+    return Number(result.rows[0].balance_gnf);
+  }
+
+  async listTransactions(userId, { limit = 50 } = {}) {
+    const result = await this.pool.query(
+      `select * from transactions where user_id = $1 order by created_at desc limit $2`,
+      [userId, limit],
+    );
+    return result.rows.map((row) => ({
+      id: row.id,
+      userId: row.user_id,
+      kind: row.kind,
+      amountGNF: Number(row.amount_gnf),
+      status: row.status,
+      operator: row.operator,
+      phoneNumber: row.phone_number,
+      reference: row.reference,
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+      settledAt: row.settled_at,
+    }));
+  }
+
+  async placeCasinoBet({
+    userId,
+    amountGNF,
+    payoutGNF,
+    game,
+    details,
+    idempotencyKey,
+  }) {
+    const stakeGNF = toGnf(amountGNF);
+    const payout = Number(payoutGNF);
+    if (!Number.isSafeInteger(payout) || payout < 0) {
+      throw new ApiError('invalid_payout', 'Gain invalide');
+    }
+    const key = normalizeIdempotencyKey(idempotencyKey);
+    const gameCode = String(game ?? '').trim();
+    if (!gameCode) throw new ApiError('invalid_game', 'Jeu inconnu');
+
+    return withTransaction(this.pool, async (client) => {
+      const existing = await client.query(
+        'select * from casino_bets where user_id = $1 and idempotency_key = $2',
+        [userId, key],
+      );
+      if (existing.rowCount) {
+        const bet = this._mapCasinoBet(existing.rows[0]);
+        const transaction = await client.query(
+          'select * from transactions where id = $1',
+          [bet.transactionId],
+        );
+        return {
+          bet,
+          transaction: transaction.rowCount
+            ? this._mapTransaction(transaction.rows[0])
+            : null,
+          balanceGNF: bet.balanceAfterGNF,
+          duplicated: true,
+        };
+      }
+
+      const balance = await this._lockWallet(client, userId);
+      if (balance < stakeGNF) {
+        throw new ApiError('insufficient_funds', 'Solde insuffisant');
+      }
+
+      const netGNF = payout - stakeGNF;
+      const balanceAfterGNF = balance + netGNF;
+      await client.query(
+        `update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+          where user_id = $2`,
+        [netGNF, userId],
+      );
+
+      const transactionId = newId('tx');
+      const insertedTransaction = await client.query(
+        `insert into transactions
+           (id, user_id, kind, amount_gnf, status, reference, idempotency_key, settled_at)
+         values ($1, $2, 'casino_bet', $3::bigint, 'completed', $4, $5, now())
+         returning *`,
+        [transactionId, userId, netGNF, gameCode, key],
+      );
+
+      const betId = newId('bet');
+      const insertedBet = await client.query(
+        `insert into casino_bets
+           (id, user_id, game, stake_gnf, payout_gnf, net_gnf, balance_after_gnf,
+            details, transaction_id, idempotency_key)
+         values ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint,
+                 $8::jsonb, $9, $10)
+         returning *`,
+        [
+          betId,
+          userId,
+          gameCode,
+          stakeGNF,
+          payout,
+          netGNF,
+          balanceAfterGNF,
+          JSON.stringify(details ?? {}),
+          transactionId,
+          key,
+        ],
+      );
+
+      return {
+        bet: this._mapCasinoBet(insertedBet.rows[0]),
+        transaction: this._mapTransaction(insertedTransaction.rows[0]),
+        balanceGNF: balanceAfterGNF,
+        duplicated: false,
+      };
+    });
+  }
+
+  _mapCasinoBet(row) {
+    let details = row.details;
+    if (typeof details === 'string') {
+      try {
+        details = JSON.parse(details);
+      } catch (_) {
+        details = {};
+      }
+    }
+    return {
+      id: row.id,
+      userId: row.user_id,
+      game: row.game,
+      stakeGNF: Number(row.stake_gnf),
+      payoutGNF: Number(row.payout_gnf),
+      netGNF: Number(row.net_gnf),
+      balanceAfterGNF: Number(row.balance_after_gnf),
+      details: details ?? {},
+      transactionId: row.transaction_id,
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+    };
+  }
+
+  async _findTransactionByKey(client, userId, key) {
+    if (!key) return null;
+    const result = await client.query(
+      'select * from transactions where user_id = $1 and idempotency_key = $2',
+      [userId, key],
+    );
+    if (!result.rowCount) return null;
+    return this._mapTransaction(result.rows[0]);
+  }
+
+  _mapTransaction(row) {
+    return {
+      id: row.id,
+      userId: row.user_id,
+      kind: row.kind,
+      amountGNF: Number(row.amount_gnf),
+      status: row.status,
+      operator: row.operator,
+      phoneNumber: row.phone_number,
+      reference: row.reference,
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+      settledAt: row.settled_at,
+    };
+  }
+
+  async createDeposit({ userId, amountGNF, operator, phoneNumber, idempotencyKey }) {
+    const amount = toGnf(amountGNF);
+    return withTransaction(this.pool, async (client) => {
+      const duplicate = await this._findTransactionByKey(client, userId, idempotencyKey);
+      const balance = await this._lockWallet(client, userId);
+      if (duplicate) return { transaction: duplicate, balanceGNF: balance, duplicated: true };
+
+      const id = newId('tx');
+      const inserted = await client.query(
+        `insert into transactions (id, user_id, kind, amount_gnf, status, operator, phone_number, idempotency_key)
+         values ($1, $2, 'deposit', $3::bigint, 'pending', $4, $5, $6) returning *`,
+        [id, userId, amount, operator ?? null, phoneNumber ?? null, idempotencyKey ?? null],
+      );
+      return {
+        transaction: this._mapTransaction(inserted.rows[0]),
+        balanceGNF: balance,
+        duplicated: false,
+      };
+    });
+  }
+
+  async createWithdrawal({ userId, amountGNF, phoneNumber, idempotencyKey }) {
+    const amount = toGnf(amountGNF);
+    return withTransaction(this.pool, async (client) => {
+      const duplicate = await this._findTransactionByKey(client, userId, idempotencyKey);
+      const balance = await this._lockWallet(client, userId);
+      if (duplicate) return { transaction: duplicate, balanceGNF: balance, duplicated: true };
+      if (this.requireKyc) {
+        const kyc = await client.query(
+          `select status from kyc_submissions
+            where user_id = $1
+            order by submitted_at desc
+            limit 1`,
+          [userId],
+        );
+        if (kyc.rows[0]?.status !== 'verified') {
+          throw new ApiError(
+            'kyc_required',
+            'Vérifiez votre identité (KYC) avant de demander un retrait',
+            403,
+          );
+        }
+      }
+      if (balance < amount) {
+        throw new ApiError('insufficient_funds', 'Solde insuffisant');
+      }
+
+      await client.query(
+        'update wallets set balance_gnf = balance_gnf - $1::bigint, updated_at = now() where user_id = $2',
+        [amount, userId],
+      );
+      const inserted = await client.query(
+        `insert into transactions (id, user_id, kind, amount_gnf, status, phone_number, idempotency_key)
+         values ($1, $2, 'withdrawal', $3::bigint, 'pending', $4, $5) returning *`,
+        [newId('tx'), userId, -amount, phoneNumber ?? null, idempotencyKey ?? null],
+      );
+      return {
+        transaction: this._mapTransaction(inserted.rows[0]),
+        balanceGNF: balance - amount,
+        duplicated: false,
+      };
+    });
+  }
+
+  async _lockWallet(client, userId) {
+    const result = await client.query(
+      'select balance_gnf from wallets where user_id = $1 for update',
+      [userId],
+    );
+    if (!result.rowCount) throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+    return Number(result.rows[0].balance_gnf);
+  }
+
+  async _settle(transactionId, action) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from transactions where id = $1 for update',
+        [transactionId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('transaction_not_found', 'Opération inconnue', 404);
+      }
+      const row = found.rows[0];
+      if (row.status !== 'pending') {
+        throw new ApiError('invalid_state', 'Opération déjà traitée', 409);
+      }
+      const amount = Number(row.amount_gnf);
+      if (action === 'confirm' && amount > 0) {
+        await client.query(
+          'update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now() where user_id = $2',
+          [amount, row.user_id],
+        );
+      }
+      if (action === 'cancel' && amount < 0) {
+        await client.query(
+          'update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now() where user_id = $2',
+          [-amount, row.user_id],
+        );
+      }
+      const updated = await client.query(
+        `update transactions set status = $1, settled_at = now() where id = $2 returning *`,
+        [action === 'confirm' ? 'completed' : 'cancelled', transactionId],
+      );
+      const wallet = await client.query('select balance_gnf from wallets where user_id = $1', [
+        row.user_id,
+      ]);
+      return {
+        transaction: this._mapTransaction(updated.rows[0]),
+        balanceGNF: Number(wallet.rows[0].balance_gnf),
+      };
+    });
+  }
+
+  confirmTransaction(transactionId) {
+    return this._settle(transactionId, 'confirm');
+  }
+
+  cancelTransaction(transactionId) {
+    return this._settle(transactionId, 'cancel');
+  }
+
+  /** Archive une partie terminée (upsert : rejouer l'archive est sans effet). */
+  async recordGame(state) {
+    const toTimestamp = (ms) => (Number.isFinite(ms) ? new Date(ms) : null);
+    const values = [
+      state.gameId,
+      state.gameType ?? 'draughts10',
+      state.players?.white ?? null,
+      state.players?.black ?? null,
+      state.result?.status ?? 'playing',
+      state.result?.reason ?? 'none',
+      state.result?.winner ?? null,
+      state.result?.moveCount ?? state.moveCount ?? 0,
+      toTimestamp(state.startedAt),
+      toTimestamp(state.finishedAt),
+      JSON.stringify(state),
+    ];
+    const result = await this.pool.query(
+      `insert into games
+         (id, game, white_user_id, black_user_id, result_status, result_reason,
+          winner, move_count, started_at, finished_at, state)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+       on conflict (id) do update set
+         result_status = excluded.result_status,
+         result_reason = excluded.result_reason,
+         winner        = excluded.winner,
+         move_count    = excluded.move_count,
+         finished_at   = excluded.finished_at,
+         state         = excluded.state
+       returning *`,
+      values,
+    );
+    return this._mapGame(result.rows[0]);
+  }
+
+  /** Supprime une partie jamais jouée (en attente annulée ou expirée). */
+  async deleteGame(gameId) {
+    const result = await this.pool.query('delete from games where id = $1', [
+      String(gameId),
+    ]);
+    return result.rowCount > 0;
+  }
+
+  async listGames(userId, { limit = 20 } = {}) {
+    const result = await this.pool.query(
+      `select g.*, wu.display_name as white_name, bu.display_name as black_name
+         from games g
+         left join users wu on wu.id = g.white_user_id
+         left join users bu on bu.id = g.black_user_id
+        where g.finished_at is not null
+          and (g.white_user_id = $1 or g.black_user_id = $1)
+        order by g.finished_at desc nulls last, g.created_at desc
+        limit $2`,
+      [userId, Math.max(1, Math.min(Number(limit) || 20, 100))],
+    );
+    return result.rows.map((row) => this._mapGame(row));
+  }
+
+  /**
+   * Parties non terminées, pour la reprise après redémarrage. On ne renvoie
+   * que celles qui ont un état sérialisé exploitable.
+   */
+  async listActiveGames() {
+    const result = await this.pool.query(
+      `select * from games
+        where finished_at is null
+        order by created_at asc`,
+    );
+    return result.rows.map((row) => this._mapGame(row));
+  }
+
+  async getGame(gameId) {
+    const result = await this.pool.query('select * from games where id = $1', [gameId]);
+    if (!result.rowCount) throw new ApiError('game_not_found', 'Partie inconnue', 404);
+    return this._mapGame(result.rows[0]);
+  }
+
+  _mapGame(row) {
+    return {
+      id: row.id,
+      game: row.game,
+      whiteUserId: row.white_user_id,
+      blackUserId: row.black_user_id,
+      whiteName: row.white_name ?? null,
+      blackName: row.black_name ?? null,
+      resultStatus: row.result_status,
+      resultReason: row.result_reason,
+      winner: row.winner,
+      moveCount: Number(row.move_count),
+      startedAt: row.started_at instanceof Date ? row.started_at.getTime() : row.started_at,
+      finishedAt: row.finished_at instanceof Date ? row.finished_at.getTime() : row.finished_at,
+      state: row.state,
+      createdAt: row.created_at instanceof Date ? row.created_at.getTime() : row.created_at,
+    };
+  }
+
+  // --- KYC ---------------------------------------------------------------
+
+  _mapKyc(row) {
+    const birthDate =
+      row.date_of_birth instanceof Date
+        ? row.date_of_birth.toISOString().slice(0, 10)
+        : String(row.date_of_birth ?? '').slice(0, 10);
+    return {
+      id: row.id,
+      userId: row.user_id,
+      fullName: row.full_name,
+      dateOfBirth: birthDate,
+      idType: row.id_type,
+      idNumberHash: row.id_number_hash,
+      idNumberLast4: row.id_number_last4,
+      documentMimeType: row.document_mime,
+      documentBase64: row.document_data,
+      status: row.status,
+      rejectionReason: row.rejection_reason,
+      submittedAt: row.submitted_at,
+      reviewedAt: row.reviewed_at,
+    };
+  }
+
+  async getKycStatus(userId) {
+    const result = await this.pool.query(
+      `select status from kyc_submissions
+        where user_id = $1
+        order by submitted_at desc
+        limit 1`,
+      [userId],
+    );
+    return result.rows[0]?.status ?? 'not_submitted';
+  }
+
+  async getKycSubmission(userId) {
+    const result = await this.pool.query(
+      `select * from kyc_submissions
+        where user_id = $1
+        order by submitted_at desc
+        limit 1`,
+      [userId],
+    );
+    return result.rowCount ? this._mapKyc(result.rows[0]) : null;
+  }
+
+  async submitKyc({ userId, ...input }) {
+    const validated = validateKycInput(input);
+    return withTransaction(this.pool, async (client) => {
+      const user = await client.query('select id from users where id = $1 for update', [
+        userId,
+      ]);
+      if (!user.rowCount) {
+        throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+      }
+      const latest = await client.query(
+        `select status from kyc_submissions
+          where user_id = $1
+          order by submitted_at desc
+          limit 1
+          for update`,
+        [userId],
+      );
+      const status = latest.rows[0]?.status;
+      if (status === 'pending') {
+        throw new ApiError(
+          'kyc_pending',
+          'Votre dossier est déjà en cours de vérification',
+          409,
+        );
+      }
+      if (status === 'verified') {
+        throw new ApiError(
+          'kyc_already_verified',
+          'Votre identité est déjà vérifiée',
+          409,
+        );
+      }
+      const inserted = await client.query(
+        `insert into kyc_submissions
+           (id, user_id, full_name, date_of_birth, id_type, id_number_hash,
+            id_number_last4, document_mime, document_data)
+         values ($1, $2, $3, $4::date, $5, $6, $7, $8, $9)
+         returning *`,
+        [
+          newId('kyc'),
+          userId,
+          validated.fullName,
+          validated.dateOfBirth,
+          validated.idType,
+          validated.idNumberHash,
+          validated.idNumberLast4,
+          validated.documentMimeType,
+          validated.documentBase64,
+        ],
+      );
+      return this._mapKyc(inserted.rows[0]);
+    });
+  }
+
+  async listKycSubmissions({ status = null, limit = 100 } = {}) {
+    const values = [];
+    let where = '';
+    if (status) {
+      values.push(status);
+      where = 'where status = $1';
+    }
+    values.push(Math.max(1, Math.min(Number(limit) || 100, 200)));
+    const result = await this.pool.query(
+      `select * from kyc_submissions ${where}
+        order by submitted_at asc
+        limit $${values.length}`,
+      values,
+    );
+    return result.rows.map((row) => this._mapKyc(row));
+  }
+
+  async getKycDocument(submissionId) {
+    const result = await this.pool.query(
+      'select document_mime, document_data from kyc_submissions where id = $1',
+      [submissionId],
+    );
+    if (!result.rowCount) {
+      throw new ApiError('kyc_not_found', 'Dossier KYC inconnu', 404);
+    }
+    return {
+      mimeType: result.rows[0].document_mime,
+      data: Buffer.from(result.rows[0].document_data, 'base64'),
+    };
+  }
+
+  async reviewKyc(submissionId, { decision, reason = null } = {}) {
+    if (decision !== 'verified' && decision !== 'rejected') {
+      throw new ApiError('invalid_decision', 'Décision invalide');
+    }
+    if (decision === 'rejected' && !String(reason ?? '').trim()) {
+      throw new ApiError('missing_reason', 'Motif de refus obligatoire');
+    }
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from kyc_submissions where id = $1 for update',
+        [submissionId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('kyc_not_found', 'Dossier KYC inconnu', 404);
+      }
+      if (found.rows[0].status !== 'pending') {
+        throw new ApiError('kyc_already_reviewed', 'Dossier déjà traité', 409);
+      }
+      const updated = await client.query(
+        `update kyc_submissions
+            set status = $1,
+                rejection_reason = $2,
+                reviewed_at = now()
+          where id = $3
+          returning *`,
+        [
+          decision,
+          decision === 'rejected' ? String(reason).trim().slice(0, 500) : null,
+          submissionId,
+        ],
+      );
+      return this._mapKyc(updated.rows[0]);
+    });
+  }
+
+  // --- Classement et statistiques ---------------------------------------
+
+  async getPlayerStats(userId) {
+    const user = await this.pool.query('select display_name from users where id = $1', [
+      userId,
+    ]);
+    if (!user.rowCount) {
+      throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+    }
+    const result = await this.pool.query(
+      `select
+         count(g.id) as games,
+         coalesce(sum(case
+           when (g.winner = 'white' and g.white_user_id = $1)
+             or (g.winner = 'black' and g.black_user_id = $1)
+           then 1 else 0 end), 0) as wins,
+         coalesce(sum(case
+           when g.result_status = 'draw' then 1 else 0 end), 0) as draws,
+         coalesce(sum(case
+           when g.result_status <> 'draw' and g.winner is not null
+             and not ((g.winner = 'white' and g.white_user_id = $1)
+               or (g.winner = 'black' and g.black_user_id = $1))
+           then 1 else 0 end), 0) as losses
+       from games g
+      where g.finished_at is not null
+        and (g.white_user_id = $1 or g.black_user_id = $1)`,
+      [userId],
+    );
+    const row = result.rows[0];
+    const wins = Number(row.wins);
+    const draws = Number(row.draws);
+    return {
+      userId,
+      displayName: user.rows[0].display_name,
+      games: Number(row.games),
+      wins,
+      draws,
+      losses: Number(row.losses),
+      points: wins * 3 + draws,
+    };
+  }
+
+  async listLeaderboard({ limit = 20 } = {}) {
+    const result = await this.pool.query(
+      `select
+         u.id as user_id,
+         u.display_name,
+         count(g.id) as games,
+         coalesce(sum(case
+           when (g.winner = 'white' and g.white_user_id = u.id)
+             or (g.winner = 'black' and g.black_user_id = u.id)
+           then 1 else 0 end), 0) as wins,
+         coalesce(sum(case
+           when g.result_status = 'draw' then 1 else 0 end), 0) as draws,
+         coalesce(sum(case
+           when g.result_status <> 'draw' and g.winner is not null
+             and not ((g.winner = 'white' and g.white_user_id = u.id)
+               or (g.winner = 'black' and g.black_user_id = u.id))
+           then 1 else 0 end), 0) as losses
+       from users u
+       join games g
+         on (g.white_user_id = u.id or g.black_user_id = u.id)
+        and g.finished_at is not null
+      group by u.id, u.display_name
+      order by wins desc, draws desc, games asc, u.display_name asc
+      limit $1`,
+      [Math.max(1, Math.min(Number(limit) || 20, 200))],
+    );
+    return result.rows.map((row, index) => {
+      const wins = Number(row.wins);
+      const draws = Number(row.draws);
+      return {
+        userId: row.user_id,
+        displayName: row.display_name,
+        games: Number(row.games),
+        wins,
+        draws,
+        losses: Number(row.losses),
+        points: wins * 3 + draws,
+        rank: index + 1,
+      };
+    });
+  }
+
+  async listTournaments() {
+    // Deux requêtes plutôt qu'une sous-requête corrélée : plus lisible et
+    // portable d'un moteur PostgreSQL à l'autre.
+    const tournaments = await this.pool.query(
+      'select * from tournaments order by created_at desc',
+    );
+    const counts = await this.pool.query(
+      'select tournament_id, count(*) as players from tournament_entries group by tournament_id',
+    );
+    const playersById = new Map(
+      counts.rows.map((row) => [row.tournament_id, Number(row.players)]),
+    );
+    return tournaments.rows.map((row) =>
+      this._mapTournament(row, playersById.get(row.id) ?? 0),
+    );
+  }
+
+  async getTournament(tournamentId) {
+    const result = await this.pool.query('select * from tournaments where id = $1', [
+      tournamentId,
+    ]);
+    if (!result.rowCount) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    const count = await this.pool.query(
+      'select count(*) as players from tournament_entries where tournament_id = $1',
+      [tournamentId],
+    );
+    return this._mapTournament(result.rows[0], Number(count.rows[0].players));
+  }
+
+  async joinTournament({ userId, tournamentId, idempotencyKey }) {
+    return withTransaction(this.pool, async (client) => {
+      const duplicate = await this._findTransactionByKey(client, userId, idempotencyKey);
+      if (duplicate) {
+        return {
+          tournament: await this.getTournament(tournamentId),
+          transaction: duplicate,
+          balanceGNF: await this.getWallet(userId),
+          duplicated: true,
+        };
+      }
+
+      // Le verrou sur la ligne du tournoi sérialise les inscriptions : deux
+      // joueurs qui cliquent en même temps ne peuvent pas dépasser 32 places.
+      const found = await client.query('select * from tournaments where id = $1 for update', [
+        tournamentId,
+      ]);
+      if (!found.rowCount) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      const tournament = this._mapTournament(found.rows[0], 0);
+
+      if (tournament.status !== 'open') {
+        throw new ApiError('tournament_closed', 'Les inscriptions sont fermées', 409);
+      }
+      const already = await client.query(
+        'select id from tournament_entries where tournament_id = $1 and user_id = $2',
+        [tournamentId, userId],
+      );
+      if (already.rowCount) {
+        throw new ApiError('already_joined', 'Vous êtes déjà inscrit à ce tournoi', 409);
+      }
+      const count = await client.query(
+        'select count(*) as total from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+      if (Number(count.rows[0].total) >= tournament.maxPlayers) {
+        throw new ApiError('tournament_full', 'Le tournoi est complet', 409);
+      }
+
+      const balance = await this._lockWallet(client, userId);
+      if (balance < tournament.entryFeeGnf) {
+        throw new ApiError(
+          'insufficient_funds',
+          `Solde insuffisant (${tournament.entryFeeGnf} GNF requis)`,
+        );
+      }
+
+      const transactionId = newId('tx');
+      await client.query(
+        `insert into transactions
+           (id, user_id, kind, amount_gnf, status, reference, idempotency_key, settled_at)
+         values ($1, $2, 'entry_fee', $3::bigint, 'completed', $4, $5, now())`,
+        [transactionId, userId, -tournament.entryFeeGnf, tournamentId, idempotencyKey ?? null],
+      );
+      await client.query(
+        'update wallets set balance_gnf = balance_gnf - $1::bigint, updated_at = now() where user_id = $2',
+        [tournament.entryFeeGnf, userId],
+      );
+      await client.query(
+        'update tournaments set prize_pool_gnf = prize_pool_gnf + $1 where id = $2',
+        [tournament.entryFeeGnf, tournamentId],
+      );
+      await client.query(
+        'insert into tournament_entries (id, tournament_id, user_id, paid_transaction_id) values ($1, $2, $3, $4)',
+        [newId('entry'), tournamentId, userId, transactionId],
+      );
+
+      const updated = await this.getTournament(tournamentId);
+      const wallet = await this.getWallet(userId);
+      return {
+        tournament: updated,
+        transaction: {
+          id: transactionId,
+          userId,
+          kind: 'entry_fee',
+          amountGNF: -tournament.entryFeeGnf,
+          status: 'completed',
+          reference: tournamentId,
+          idempotencyKey: idempotencyKey ?? null,
+        },
+        balanceGNF: wallet,
+        duplicated: false,
+      };
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fabrique
+// ---------------------------------------------------------------------------
+
+async function migrate(pool) {
+  const sql = fs
+    .readFileSync(path.join(__dirname, 'schema.sql'), 'utf8')
+    .replace(/^\s*--.*$/gm, '');
+  const statements = sql
+    .split(';')
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0);
+  for (const statement of statements) {
+    await pool.query(statement);
+  }
+}
+
+/**
+ * Crée la couche de données.
+ * - `{ pool }` : utilise PostgreSQL (pool `pg` ou équivalent) et applique le schéma.
+ * - sans pool ni DATABASE_URL : repli mémoire, avec un avertissement.
+ * `migrateSchema: false` évite de rejouer le schéma (base déjà migrée).
+ */
+async function createStore({
+  pool = null,
+  databaseUrl = null,
+  seed = true,
+  migrateSchema = true,
+  requireKyc = false,
+} = {}) {
+  let actualPool = pool;
+  if (!actualPool && databaseUrl) {
+    const { Pool } = require('pg');
+    const needsSsl = /render\.com|supabase\.co|amazonaws\.com|neon\.tech/.test(databaseUrl);
+    actualPool = new Pool({
+      connectionString: databaseUrl,
+      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+    });
+  }
+  if (actualPool) {
+    if (migrateSchema) await migrate(actualPool);
+    return { store: new PostgresStore(actualPool, { requireKyc }), kind: 'postgres' };
+  }
+  return { store: new MemoryStore({ seed, requireKyc }), kind: 'memory' };
+}
+
+module.exports = {
+  ApiError,
+  MemoryStore,
+  PostgresStore,
+  createStore,
+  migrate,
+  normalizePhone,
+  toGnf,
+  newId,
+};

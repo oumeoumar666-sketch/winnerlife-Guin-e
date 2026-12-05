@@ -10,15 +10,14 @@
 // /wallet/... continuent de recevoir une vraie réponse au lieu d'un 404.
 
 const http = require('node:http');
-const path = require('node:path');
 const express = require('express');
 const { Server } = require('socket.io');
 
-const { createStore } = require(path.join(__dirname, 'src/store'));
-const { createApi } = require(path.join(__dirname, 'src/api'));
-const { GameManager } = require(path.join(__dirname, 'src/games'));
-const { createGamesApi } = require(path.join(__dirname, 'src/games_api'));
-const { attachRealtime } = require(path.join(__dirname, 'src/realtime'));
+const { createStore } = require('./src/store');
+const { createApi } = require('./src/api');
+const { GameManager } = require('./src/games');
+const { createGamesApi } = require('./src/games_api');
+const { attachRealtime } = require('./src/realtime');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
