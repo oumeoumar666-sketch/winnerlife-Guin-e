@@ -203,6 +203,135 @@ function suite(name, options) {
       assert.equal(second.body.duplicated, true);
     });
 
+    test('le dépôt Orange Money fournit le code USSD et accepte une référence unique', async () => {
+      const config = await call(base, 'GET', '/api/payments/config');
+      assert.equal(config.status, 200);
+      assert.equal(config.body.success, true);
+      const orange = config.body.operators.find(
+        (operator) => operator.name === 'Orange Money',
+      );
+      assert.equal(orange.merchantNumber, '610828649');
+      assert.equal(config.body.referenceRequired, true);
+
+      const user = await registerUser(base, '622400001');
+      const deposit = await call(base, 'POST', '/api/wallet/deposit', {
+        token: user.token,
+        body: {
+          amountGNF: 25000,
+          operator: 'Orange Money',
+          phoneNumber: '622400001',
+        },
+      });
+      assert.equal(deposit.status, 200, JSON.stringify(deposit.body));
+      assert.equal(deposit.body.status, 'pending');
+      assert.equal(deposit.body.payment.merchantNumber, '610828649');
+      assert.equal(deposit.body.payment.ussdCode, '*144*1*1*610828649*25000#');
+      assert.equal(deposit.body.payment.referenceRequired, true);
+      assert.match(deposit.body.payment.instructions.join(' '), /code secret/i);
+
+      const invalid = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${deposit.body.transactionId}/reference`,
+        { token: user.token, body: { reference: '??' } },
+      );
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.body.code, 'invalid_reference');
+
+      const attached = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${deposit.body.transactionId}/reference`,
+        { token: user.token, body: { reference: ' om 987654321 ' } },
+      );
+      assert.equal(attached.status, 200, JSON.stringify(attached.body));
+      assert.equal(attached.body.reference, 'OM987654321');
+
+      const replay = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${deposit.body.transactionId}/reference`,
+        { token: user.token, body: { reference: 'OM987654321' } },
+      );
+      assert.equal(replay.status, 200);
+      assert.equal(replay.body.reference, 'OM987654321');
+
+      const history = await call(
+        base,
+        'GET',
+        `/api/wallet/${user.userId}/transactions`,
+        { token: user.token },
+      );
+      assert.equal(history.body.transactions[0].reference, 'OM987654321');
+
+      const admin = await call(
+        base,
+        'GET',
+        `/api/admin/transactions?kind=deposit&userId=${user.userId}`,
+        { admin: ADMIN },
+      );
+      assert.equal(admin.status, 200);
+      assert.equal(admin.body.transactions[0].reference, 'OM987654321');
+
+      const confirmed = await call(
+        base,
+        'POST',
+        `/api/admin/transactions/${deposit.body.transactionId}/confirm`,
+        { admin: ADMIN },
+      );
+      assert.equal(confirmed.status, 200);
+      assert.equal(confirmed.body.newBalanceGNF, 25000);
+
+      const after = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${deposit.body.transactionId}/reference`,
+        { token: user.token, body: { reference: 'OM000000001' } },
+      );
+      assert.equal(after.status, 409);
+      assert.equal(after.body.code, 'invalid_state');
+    });
+
+    test('un identifiant de transaction ne peut pas être réutilisé par un autre dépôt', async () => {
+      const alice = await registerUser(base, '622400002');
+      const bob = await registerUser(base, '622400003');
+      const first = await call(base, 'POST', '/api/wallet/deposit', {
+        token: alice.token,
+        body: { amountGNF: 10000, operator: 'Orange Money' },
+      });
+      const second = await call(base, 'POST', '/api/wallet/deposit', {
+        token: bob.token,
+        body: { amountGNF: 10000, operator: 'Orange Money' },
+      });
+      assert.equal(first.status, 200, JSON.stringify(first.body));
+      assert.equal(second.status, 200, JSON.stringify(second.body));
+
+      const attached = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${first.body.transactionId}/reference`,
+        { token: alice.token, body: { reference: 'OM555555555' } },
+      );
+      assert.equal(attached.status, 200, JSON.stringify(attached.body));
+
+      const reused = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${second.body.transactionId}/reference`,
+        { token: bob.token, body: { reference: 'om555555555' } },
+      );
+      assert.equal(reused.status, 409);
+      assert.equal(reused.body.code, 'duplicate_reference');
+
+      const stolen = await call(
+        base,
+        'POST',
+        `/api/wallet/deposits/${second.body.transactionId}/reference`,
+        { token: alice.token, body: { reference: 'OM666666666' } },
+      );
+      assert.equal(stolen.status, 404, 'un joueur ne modifie que ses dépôts');
+    });
+
     test('un retrait réserve les fonds et les rend si annulé', async () => {
       const user = await fundedUser(base, '622100007', 50000);
       const withdraw = await call(base, 'POST', '/api/wallet/withdraw', {

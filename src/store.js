@@ -15,6 +15,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
+const { normalizePaymentReference } = require('./payments');
+
 /** Erreur métier, convertie en réponse HTTP par la couche API. */
 class ApiError extends Error {
   constructor(code, message, httpStatus = 400) {
@@ -93,6 +95,129 @@ const KYC_DOCUMENT_MIME_TYPES = new Set([
 ]);
 
 const KYC_MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Validation des tournois (administration)
+// ---------------------------------------------------------------------------
+
+const TOURNAMENT_GAMES = new Set([
+  'draughts10',
+  'chess',
+  'roulette',
+  'slots',
+  'racing',
+]);
+const TOURNAMENT_FORMATS = new Set(['swiss', 'knockout', 'round_robin']);
+const TOURNAMENT_EDITABLE_STATUSES = new Set(['open', 'running']);
+
+function clampLimit(value, fallback = 100, max = 500) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return fallback;
+  return Math.max(1, Math.min(Math.floor(number), max));
+}
+
+function toIntegerInRange(value, { min, max, code, message }) {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) {
+    throw new ApiError(code, message);
+  }
+  return number;
+}
+
+function parseStartsAt(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new ApiError('invalid_starts_at', 'Date de début invalide');
+  }
+  return date;
+}
+
+/**
+ * Valide les champs d'un tournoi. `requireName` distingue la création d'une
+ * modification partielle : en modification, seuls les champs fournis sont
+ * contrôlés et renvoyés.
+ */
+function validateTournamentFields(input, { requireName = true } = {}) {
+  const source = input ?? {};
+  const output = {};
+  const provided = (key) => source[key] !== undefined;
+
+  if (requireName || provided('name')) {
+    const name = String(source.name ?? '').trim();
+    if (name.length < 3 || name.length > 120) {
+      throw new ApiError('invalid_name', 'Nom du tournoi invalide (3 à 120 caractères)');
+    }
+    output.name = name;
+  }
+
+  if (requireName || provided('game')) {
+    const game = String(source.game ?? 'draughts10').trim();
+    if (!TOURNAMENT_GAMES.has(game)) {
+      throw new ApiError('invalid_game', 'Jeu du tournoi inconnu');
+    }
+    output.game = game;
+  }
+
+  if (requireName || provided('format')) {
+    const format = String(source.format ?? 'swiss').trim();
+    if (!TOURNAMENT_FORMATS.has(format)) {
+      throw new ApiError('invalid_format', 'Format de tournoi inconnu');
+    }
+    output.format = format;
+  }
+
+  if (requireName || provided('entryFeeGnf')) {
+    output.entryFeeGnf = toIntegerInRange(source.entryFeeGnf ?? 0, {
+      min: 0,
+      max: 100000000,
+      code: 'invalid_entry_fee',
+      message: 'Frais d’entrée invalides',
+    });
+  }
+
+  if (requireName || provided('maxPlayers')) {
+    output.maxPlayers = toIntegerInRange(source.maxPlayers ?? 32, {
+      min: 2,
+      max: 256,
+      code: 'invalid_max_players',
+      message: 'Nombre de joueurs invalide (2 à 256)',
+    });
+  }
+
+  if (requireName || provided('rounds')) {
+    output.rounds = toIntegerInRange(source.rounds ?? 5, {
+      min: 1,
+      max: 20,
+      code: 'invalid_rounds',
+      message: 'Nombre de rondes invalide (1 à 20)',
+    });
+  }
+
+  if (requireName || provided('moveTimeMs')) {
+    output.moveTimeMs = toIntegerInRange(source.moveTimeMs ?? 60000, {
+      min: 5000,
+      max: 3600000,
+      code: 'invalid_move_time',
+      message: 'Temps par coup invalide',
+    });
+  }
+
+  if (requireName || provided('prizePoolGnf')) {
+    output.prizePoolGnf = toIntegerInRange(source.prizePoolGnf ?? 0, {
+      min: 0,
+      max: 100000000,
+      code: 'invalid_prize_pool',
+      message: 'Cagnotte invalide',
+    });
+  }
+
+  if (requireName || provided('startsAt')) {
+    output.startsAt = parseStartsAt(source.startsAt);
+  }
+
+  return output;
+}
 
 /** Vérifie la signature réelle du fichier, pas seulement le type annoncé. */
 function sniffDocumentMime(buffer) {
@@ -241,6 +366,7 @@ class MemoryStore {
     this.games = new Map();
     this.kycSubmissions = new Map();
     this.loginCodes = new Map();
+    this.blockedPlayers = new Map();
     if (seed) this._seedTournament();
   }
 
@@ -293,6 +419,10 @@ class MemoryStore {
 
   async requestLoginCode(phoneRaw) {
     const phone = normalizePhone(phoneRaw);
+    const existingId = this.usersByPhone.get(phone);
+    if (existingId && this.blockedPlayers.has(existingId)) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
     const last = this.loginCodes.get(phone);
     if (last && this.clock() - last.createdAt.getTime() < CODE_COOLDOWN_MS) {
       throw new ApiError(
@@ -325,6 +455,9 @@ class MemoryStore {
     }
     record.consumed = true;
     const user = this._getOrCreateUser(phone);
+    if (this.blockedPlayers.has(user.id)) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
     user.authToken = crypto.randomBytes(32).toString('hex');
     return {
       userId: user.id,
@@ -344,6 +477,7 @@ class MemoryStore {
           displayName: user.displayName,
           balanceGNF: this.wallets.get(user.id) ?? 0,
           kycStatus: this._latestKyc(user.id)?.status ?? 'not_submitted',
+          blocked: this.blockedPlayers.has(user.id),
         };
       }
     }
@@ -361,6 +495,159 @@ class MemoryStore {
       .filter((tx) => tx.userId === userId)
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, limit);
+  }
+
+  // --- Administration ----------------------------------------------------
+
+  _playerView(user) {
+    const block = this.blockedPlayers.get(user.id);
+    return {
+      id: user.id,
+      phone: user.phone,
+      displayName: user.displayName,
+      balanceGNF: this.wallets.get(user.id) ?? 0,
+      kycStatus: this._latestKyc(user.id)?.status ?? 'not_submitted',
+      blocked: Boolean(block),
+      blockedReason: block?.reason ?? null,
+      blockedAt: block?.blockedAt ?? null,
+      createdAt: user.createdAt,
+    };
+  }
+
+  async listPlayers({ search = null, limit = 100 } = {}) {
+    const needle = String(search ?? '').trim().toLowerCase();
+    return [...this.users.values()]
+      .filter((user) => {
+        if (!needle) return true;
+        return (
+          user.phone.toLowerCase().includes(needle) ||
+          user.displayName.toLowerCase().includes(needle) ||
+          user.id.toLowerCase().includes(needle)
+        );
+      })
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, clampLimit(limit))
+      .map((user) => this._playerView(user));
+  }
+
+  async setPlayerBlocked(userId, { blocked, reason = null } = {}) {
+    const user = this._requireUser(userId);
+    if (blocked) {
+      const existing = this.blockedPlayers.get(userId);
+      this.blockedPlayers.set(userId, {
+        reason:
+          String(reason ?? existing?.reason ?? '')
+            .trim()
+            .slice(0, 500) || null,
+        blockedAt: existing?.blockedAt ?? new Date(this.clock()),
+      });
+    } else {
+      this.blockedPlayers.delete(userId);
+    }
+    return this._playerView(user);
+  }
+
+  async listAllTransactions({ status = null, kind = null, userId = null, limit = 100 } = {}) {
+    return [...this.transactions.values()]
+      .filter(
+        (tx) =>
+          (!status || tx.status === status) &&
+          (!kind || tx.kind === kind) &&
+          (!userId || tx.userId === userId),
+      )
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, clampLimit(limit))
+      .map((tx) => {
+        const user = this.users.get(tx.userId);
+        return {
+          ...tx,
+          phone: user?.phone ?? null,
+          displayName: user?.displayName ?? null,
+        };
+      });
+  }
+
+  async getAdminStats() {
+    let totalDepositsGNF = 0;
+    let totalWithdrawalsGNF = 0;
+    let entryFeesGNF = 0;
+    let prizesPaidGNF = 0;
+    let pendingTransactions = 0;
+    let pendingWithdrawals = 0;
+    let pendingDeposits = 0;
+    let pendingWithdrawalsGNF = 0;
+    let pendingDepositsGNF = 0;
+    const operators = new Map();
+
+    for (const tx of this.transactions.values()) {
+      if (tx.status === 'pending') {
+        pendingTransactions += 1;
+        if (tx.kind === 'withdrawal') {
+          pendingWithdrawals += 1;
+          pendingWithdrawalsGNF += Math.abs(tx.amountGNF);
+        }
+        if (tx.kind === 'deposit') {
+          pendingDeposits += 1;
+          pendingDepositsGNF += tx.amountGNF;
+        }
+      }
+      if (tx.status !== 'completed') continue;
+      if (tx.kind === 'deposit') {
+        totalDepositsGNF += tx.amountGNF;
+        const key = tx.operator ?? 'Inconnu';
+        const current = operators.get(key) ?? {
+          operator: key,
+          depositsGNF: 0,
+          count: 0,
+        };
+        current.depositsGNF += tx.amountGNF;
+        current.count += 1;
+        operators.set(key, current);
+      } else if (tx.kind === 'withdrawal') {
+        totalWithdrawalsGNF += Math.abs(tx.amountGNF);
+      } else if (tx.kind === 'entry_fee') {
+        entryFeesGNF += Math.abs(tx.amountGNF);
+      } else if (tx.kind === 'tournament_prize') {
+        prizesPaidGNF += tx.amountGNF;
+      }
+    }
+
+    let casinoStakesGNF = 0;
+    let casinoPayoutsGNF = 0;
+    for (const bet of this.casinoBets.values()) {
+      casinoStakesGNF += bet.stakeGNF;
+      casinoPayoutsGNF += bet.payoutGNF;
+    }
+
+    const casinoRevenueGNF = casinoStakesGNF - casinoPayoutsGNF;
+    const tournaments = [...this.tournaments.values()];
+    return {
+      players: this.users.size,
+      activeTournaments: tournaments.filter(
+        (tournament) => tournament.status === 'open' || tournament.status === 'running',
+      ).length,
+      totalTournaments: tournaments.length,
+      pendingKyc: [...this.kycSubmissions.values()].filter(
+        (submission) => submission.status === 'pending',
+      ).length,
+      pendingTransactions,
+      pendingWithdrawals,
+      pendingDeposits,
+      pendingWithdrawalsGNF,
+      pendingDepositsGNF,
+      totalDepositsGNF,
+      totalWithdrawalsGNF,
+      casinoStakesGNF,
+      casinoPayoutsGNF,
+      casinoRevenueGNF,
+      entryFeesGNF,
+      prizesPaidGNF,
+      totalVolumeGNF: casinoStakesGNF + entryFeesGNF,
+      commissionGNF: casinoRevenueGNF + entryFeesGNF - prizesPaidGNF,
+      operators: [...operators.values()].sort(
+        (a, b) => b.depositsGNF - a.depositsGNF,
+      ),
+    };
   }
 
   /**
@@ -460,6 +747,56 @@ class MemoryStore {
     };
     this.transactions.set(transaction.id, transaction);
     return { transaction, balanceGNF: this.wallets.get(userId), duplicated: false };
+  }
+
+  /**
+   * Enregistre l'identifiant de la transaction Mobile Money d'un dépôt.
+   *
+   * Un même identifiant ne peut pas servir à deux dépôts : c'est la première
+   * protection contre la réutilisation d'un paiement déjà crédité. Une
+   * référence déjà enregistrée ne peut plus être remplacée par le joueur.
+   */
+  async attachDepositReference({ userId, depositId, reference }) {
+    const normalized = normalizePaymentReference(reference);
+    if (!normalized) {
+      throw new ApiError(
+        'invalid_reference',
+        'Identifiant de transaction Mobile Money invalide',
+      );
+    }
+    const transaction = this.transactions.get(depositId);
+    if (!transaction || transaction.userId !== userId) {
+      throw new ApiError('deposit_not_found', 'Dépôt inconnu', 404);
+    }
+    if (transaction.kind !== 'deposit') {
+      throw new ApiError('invalid_kind', 'Cette opération n’est pas un dépôt');
+    }
+    if (transaction.status !== 'pending') {
+      throw new ApiError('invalid_state', 'Ce dépôt a déjà été traité', 409);
+    }
+    if (transaction.reference) {
+      if (transaction.reference === normalized) return transaction;
+      throw new ApiError(
+        'reference_locked',
+        'Une référence est déjà enregistrée pour ce dépôt',
+        409,
+      );
+    }
+    const reused = [...this.transactions.values()].some(
+      (tx) =>
+        tx.id !== depositId &&
+        tx.kind === 'deposit' &&
+        tx.reference === normalized,
+    );
+    if (reused) {
+      throw new ApiError(
+        'duplicate_reference',
+        'Cet identifiant de transaction est déjà utilisé',
+        409,
+      );
+    }
+    transaction.reference = normalized;
+    return transaction;
   }
 
   async createWithdrawal({ userId, amountGNF, phoneNumber, idempotencyKey }) {
@@ -587,7 +924,15 @@ class MemoryStore {
     return [...this.kycSubmissions.values()]
       .filter((submission) => !status || submission.status === status)
       .sort((a, b) => a.submittedAt - b.submittedAt)
-      .slice(0, Math.max(1, Math.min(Number(limit) || 100, 200)));
+      .slice(0, Math.max(1, Math.min(Number(limit) || 100, 200)))
+      .map((submission) => {
+        const user = this.users.get(submission.userId);
+        return {
+          ...submission,
+          phone: user?.phone ?? null,
+          displayName: user?.displayName ?? null,
+        };
+      });
   }
 
   async getKycDocument(submissionId) {
@@ -816,6 +1161,208 @@ class MemoryStore {
       duplicated: false,
     };
   }
+
+  // --- Administration des tournois ---------------------------------------
+
+  async createTournament(input) {
+    const fields = validateTournamentFields(input, { requireName: true });
+    const tournament = {
+      id: newId('tournament'),
+      name: fields.name,
+      game: fields.game,
+      format: fields.format,
+      entryFeeGnf: fields.entryFeeGnf,
+      maxPlayers: fields.maxPlayers,
+      rounds: fields.rounds,
+      moveTimeMs: fields.moveTimeMs,
+      status: 'open',
+      prizePoolGnf: fields.prizePoolGnf,
+      startsAt: fields.startsAt,
+      createdAt: new Date(this.clock()),
+    };
+    this.tournaments.set(tournament.id, tournament);
+    return this.getTournament(tournament.id);
+  }
+
+  async updateTournament(tournamentId, input) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    const fields = validateTournamentFields(input, { requireName: false });
+    const players = this._countEntries(tournamentId);
+
+    if (input?.status !== undefined) {
+      const status = String(input.status);
+      if (!TOURNAMENT_EDITABLE_STATUSES.has(status)) {
+        throw new ApiError(
+          'invalid_status',
+          'Utilisez la clôture ou l’annulation pour terminer un tournoi',
+        );
+      }
+      fields.status = status;
+    }
+
+    if (Object.keys(fields).length === 0) {
+      throw new ApiError('no_changes', 'Aucune modification fournie');
+    }
+    if (
+      players > 0 &&
+      ((fields.entryFeeGnf !== undefined && fields.entryFeeGnf !== tournament.entryFeeGnf) ||
+        (fields.maxPlayers !== undefined && fields.maxPlayers < players))
+    ) {
+      throw new ApiError(
+        'tournament_started',
+        'Les inscriptions ont commencé : frais et capacité ne sont plus modifiables',
+        409,
+      );
+    }
+
+    Object.assign(tournament, fields);
+    return this.getTournament(tournamentId);
+  }
+
+  async listTournamentEntries(tournamentId) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    const rows = [];
+    for (const entry of this.entries.values()) {
+      if (entry.tournamentId !== tournamentId) continue;
+      const user = this.users.get(entry.userId);
+      rows.push({
+        userId: entry.userId,
+        displayName: user?.displayName ?? 'Joueur',
+        phone: user?.phone ?? null,
+        balanceGNF: this.wallets.get(entry.userId) ?? 0,
+        kycStatus: this._latestKyc(entry.userId)?.status ?? 'not_submitted',
+        paidTransactionId: entry.paidTransactionId,
+        joinedAt: entry.createdAt,
+      });
+    }
+    return rows.sort((a, b) => a.joinedAt - b.joinedAt);
+  }
+
+  async settleTournament(tournamentId, { winners } = {}) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    if (tournament.status === 'finished') {
+      throw new ApiError('tournament_finished', 'Tournoi déjà clôturé', 409);
+    }
+    if (tournament.status === 'cancelled') {
+      throw new ApiError('tournament_cancelled', 'Tournoi annulé', 409);
+    }
+    if (!Array.isArray(winners) || winners.length === 0) {
+      throw new ApiError('invalid_winners', 'Indiquez au moins un gagnant');
+    }
+
+    const seen = new Set();
+    let totalPaidGNF = 0;
+    for (const winner of winners) {
+      const userId = String(winner?.userId ?? '');
+      const amountGNF = Number(winner?.amountGNF);
+      if (!userId || seen.has(userId)) {
+        throw new ApiError('invalid_winners', 'Gagnant en double ou identifiant manquant');
+      }
+      if (!Number.isSafeInteger(amountGNF) || amountGNF <= 0) {
+        throw new ApiError('invalid_prize', 'Montant du prix invalide');
+      }
+      if (!this.entries.has(`${tournamentId}|${userId}`)) {
+        throw new ApiError(
+          'player_not_registered',
+          'Un gagnant ne participe pas à ce tournoi',
+        );
+      }
+      seen.add(userId);
+      totalPaidGNF += amountGNF;
+    }
+    if (totalPaidGNF > tournament.prizePoolGnf) {
+      throw new ApiError(
+        'prize_exceeds_pool',
+        `La cagnotte disponible est de ${tournament.prizePoolGnf} GNF`,
+      );
+    }
+
+    const payouts = [];
+    const now = new Date(this.clock());
+    for (const winner of winners) {
+      const userId = String(winner.userId);
+      const amountGNF = Number(winner.amountGNF);
+      const transaction = {
+        id: newId('tx'),
+        userId,
+        kind: 'tournament_prize',
+        amountGNF,
+        status: 'completed',
+        operator: null,
+        phoneNumber: null,
+        reference: tournamentId,
+        idempotencyKey: null,
+        createdAt: now,
+        settledAt: now,
+      };
+      this.transactions.set(transaction.id, transaction);
+      this.wallets.set(userId, (this.wallets.get(userId) ?? 0) + amountGNF);
+      payouts.push({ userId, amountGNF, transactionId: transaction.id });
+    }
+    tournament.status = 'finished';
+
+    return {
+      tournament: await this.getTournament(tournamentId),
+      payouts,
+      totalPaidGNF,
+      remainingPrizePoolGNF: tournament.prizePoolGnf - totalPaidGNF,
+    };
+  }
+
+  async cancelTournament(tournamentId) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    if (tournament.status === 'finished') {
+      throw new ApiError('tournament_finished', 'Tournoi déjà clôturé', 409);
+    }
+    if (tournament.status === 'cancelled') {
+      throw new ApiError('tournament_cancelled', 'Tournoi déjà annulé', 409);
+    }
+
+    const refunds = [];
+    const now = new Date(this.clock());
+    let refundedGNF = 0;
+    for (const entry of this.entries.values()) {
+      if (entry.tournamentId !== tournamentId) continue;
+      const paid = this.transactions.get(entry.paidTransactionId);
+      const amountGNF = paid ? Math.abs(paid.amountGNF) : 0;
+      if (amountGNF <= 0) continue;
+      const transaction = {
+        id: newId('tx'),
+        userId: entry.userId,
+        kind: 'entry_refund',
+        amountGNF,
+        status: 'completed',
+        operator: null,
+        phoneNumber: null,
+        reference: tournamentId,
+        idempotencyKey: null,
+        createdAt: now,
+        settledAt: now,
+      };
+      this.transactions.set(transaction.id, transaction);
+      this.wallets.set(
+        entry.userId,
+        (this.wallets.get(entry.userId) ?? 0) + amountGNF,
+      );
+      refundedGNF += amountGNF;
+      refunds.push({
+        userId: entry.userId,
+        amountGNF,
+        transactionId: transaction.id,
+      });
+    }
+    tournament.status = 'cancelled';
+
+    return {
+      tournament: await this.getTournament(tournamentId),
+      refunds,
+      refundedGNF,
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +1415,15 @@ class PostgresStore {
 
   async requestLoginCode(phoneRaw) {
     const phone = normalizePhone(phoneRaw);
+    const blocked = await this.pool.query(
+      `select 1 from users u
+         join player_blocks b on b.user_id = u.id
+        where u.phone = $1`,
+      [phone],
+    );
+    if (blocked.rowCount) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
     const last = await this.pool.query(
       'select created_at from login_codes where phone = $1 order by created_at desc limit 1',
       [phone],
@@ -902,6 +1458,19 @@ class PostgresStore {
     return withTransaction(this.pool, async (client) => {
       const existing = await client.query('select * from users where phone = $1', [phone]);
       let user = existing.rows[0];
+      if (user) {
+        const blocked = await client.query(
+          'select 1 from player_blocks where user_id = $1',
+          [user.id],
+        );
+        if (blocked.rowCount) {
+          throw new ApiError(
+            'account_blocked',
+            'Ce compte est bloqué. Contactez le support.',
+            403,
+          );
+        }
+      }
       if (!user) {
         const id = newId('user');
         await client.query(
@@ -929,8 +1498,10 @@ class PostgresStore {
   async findUserByToken(token) {
     if (!token) return null;
     const result = await this.pool.query(
-      `select u.id, u.phone, u.display_name, w.balance_gnf
-         from users u join wallets w on w.user_id = u.id
+      `select u.id, u.phone, u.display_name, w.balance_gnf, b.user_id as blocked_user_id
+         from users u
+         join wallets w on w.user_id = u.id
+         left join player_blocks b on b.user_id = u.id
         where u.auth_token = $1`,
       [token],
     );
@@ -951,6 +1522,7 @@ class PostgresStore {
       displayName: row.display_name,
       balanceGNF: Number(row.balance_gnf),
       kycStatus: kyc.rows[0]?.status ?? 'not_submitted',
+      blocked: Boolean(row.blocked_user_id),
     };
   }
 
@@ -980,6 +1552,164 @@ class PostgresStore {
       createdAt: row.created_at,
       settledAt: row.settled_at,
     }));
+  }
+
+  // --- Administration ----------------------------------------------------
+
+  async listPlayers({ search = null, limit = 100 } = {}) {
+    const needle = String(search ?? '').trim().toLowerCase();
+    const values = [];
+    let where = '';
+    if (needle) {
+      values.push(`%${needle}%`);
+      where =
+        'where (lower(u.phone) like $1 or lower(u.display_name) like $1 or lower(u.id) like $1)';
+    }
+    values.push(clampLimit(limit));
+    const result = await this.pool.query(
+      `select u.id, u.phone, u.display_name, u.created_at,
+              coalesce(w.balance_gnf, 0) as balance_gnf,
+              b.reason as blocked_reason, b.blocked_at
+         from users u
+         left join wallets w on w.user_id = u.id
+         left join player_blocks b on b.user_id = u.id
+         ${where}
+        order by u.created_at desc
+        limit $${values.length}`,
+      values,
+    );
+
+    // Dernier dossier KYC par joueur, calculé en JavaScript pour rester
+    // compatible avec pg-mem (pas de jointure latérale).
+    const kyc = await this.pool.query(
+      'select user_id, status, submitted_at from kyc_submissions order by submitted_at asc',
+    );
+    const latestKyc = new Map();
+    for (const row of kyc.rows) latestKyc.set(row.user_id, row.status);
+
+    return result.rows.map((row) => ({
+      id: row.id,
+      phone: row.phone,
+      displayName: row.display_name,
+      balanceGNF: Number(row.balance_gnf),
+      kycStatus: latestKyc.get(row.id) ?? 'not_submitted',
+      blocked: row.blocked_at != null,
+      blockedReason: row.blocked_reason ?? null,
+      blockedAt: row.blocked_at ?? null,
+      createdAt: row.created_at,
+    }));
+  }
+
+  async setPlayerBlocked(userId, { blocked, reason = null } = {}) {
+    const user = await this.pool.query('select id from users where id = $1', [userId]);
+    if (!user.rowCount) {
+      throw new ApiError('user_not_found', 'Utilisateur inconnu', 404);
+    }
+    if (blocked) {
+      await this.pool.query('delete from player_blocks where user_id = $1', [userId]);
+      await this.pool.query(
+        'insert into player_blocks (user_id, reason) values ($1, $2)',
+        [userId, String(reason ?? '').trim().slice(0, 500) || null],
+      );
+    } else {
+      await this.pool.query('delete from player_blocks where user_id = $1', [userId]);
+    }
+    const players = await this.listPlayers({ search: userId, limit: 1 });
+    return players[0];
+  }
+
+  async listAllTransactions({ status = null, kind = null, userId = null, limit = 100 } = {}) {
+    const values = [];
+    const where = [];
+    if (status) {
+      values.push(status);
+      where.push(`t.status = $${values.length}`);
+    }
+    if (kind) {
+      values.push(kind);
+      where.push(`t.kind = $${values.length}`);
+    }
+    if (userId) {
+      values.push(userId);
+      where.push(`t.user_id = $${values.length}`);
+    }
+    values.push(clampLimit(limit));
+    const result = await this.pool.query(
+      `select t.*, u.phone, u.display_name
+         from transactions t
+         join users u on u.id = t.user_id
+         ${where.length ? `where ${where.join(' and ')}` : ''}
+        order by t.created_at desc
+        limit $${values.length}`,
+      values,
+    );
+    return result.rows.map((row) => ({
+      ...this._mapTransaction(row),
+      phone: row.phone,
+      displayName: row.display_name,
+    }));
+  }
+
+  async getAdminStats() {
+    const result = await this.pool.query(
+      `select
+         (select count(*) from users) as players,
+         (select count(*) from tournaments where status in ('open', 'running')) as active_tournaments,
+         (select count(*) from tournaments) as total_tournaments,
+         (select count(*) from kyc_submissions where status = 'pending') as pending_kyc,
+         (select count(*) from transactions where status = 'pending') as pending_transactions,
+         (select count(*) from transactions where kind = 'withdrawal' and status = 'pending') as pending_withdrawals,
+         (select count(*) from transactions where kind = 'deposit' and status = 'pending') as pending_deposits,
+         (select coalesce(sum(amount_gnf), 0) from transactions where kind = 'deposit' and status = 'completed') as total_deposits,
+         (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'withdrawal' and status = 'completed') as total_withdrawals,
+         (select coalesce(sum(stake_gnf), 0) from casino_bets) as casino_stakes,
+         (select coalesce(sum(payout_gnf), 0) from casino_bets) as casino_payouts,
+         (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'entry_fee' and status = 'completed') as entry_fees,
+         (select coalesce(sum(amount_gnf), 0) from transactions where kind = 'tournament_prize' and status = 'completed') as prizes_paid,
+         (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'withdrawal' and status = 'pending') as pending_withdrawals_gnf,
+         (select coalesce(sum(amount_gnf), 0) from transactions where kind = 'deposit' and status = 'pending') as pending_deposits_gnf`,
+    );
+    const row = result.rows[0] ?? {};
+    const operatorsResult = await this.pool.query(
+      `select operator, count(*) as count, coalesce(sum(amount_gnf), 0) as total
+         from transactions
+        where kind = 'deposit' and status = 'completed'
+        group by operator`,
+    );
+    const operators = operatorsResult.rows
+      .map((operator) => ({
+        operator: operator.operator ?? 'Inconnu',
+        depositsGNF: Number(operator.total),
+        count: Number(operator.count),
+      }))
+      .sort((a, b) => b.depositsGNF - a.depositsGNF);
+
+    const casinoStakesGNF = Number(row.casino_stakes);
+    const casinoPayoutsGNF = Number(row.casino_payouts);
+    const entryFeesGNF = Number(row.entry_fees);
+    const prizesPaidGNF = Number(row.prizes_paid);
+    const casinoRevenueGNF = casinoStakesGNF - casinoPayoutsGNF;
+    return {
+      players: Number(row.players),
+      activeTournaments: Number(row.active_tournaments),
+      totalTournaments: Number(row.total_tournaments),
+      pendingKyc: Number(row.pending_kyc),
+      pendingTransactions: Number(row.pending_transactions),
+      pendingWithdrawals: Number(row.pending_withdrawals),
+      pendingDeposits: Number(row.pending_deposits),
+      pendingWithdrawalsGNF: Number(row.pending_withdrawals_gnf),
+      pendingDepositsGNF: Number(row.pending_deposits_gnf),
+      totalDepositsGNF: Number(row.total_deposits),
+      totalWithdrawalsGNF: Number(row.total_withdrawals),
+      casinoStakesGNF,
+      casinoPayoutsGNF,
+      casinoRevenueGNF,
+      entryFeesGNF,
+      prizesPaidGNF,
+      totalVolumeGNF: casinoStakesGNF + entryFeesGNF,
+      commissionGNF: casinoRevenueGNF + entryFeesGNF - prizesPaidGNF,
+      operators,
+    };
   }
 
   async placeCasinoBet({
@@ -1141,6 +1871,73 @@ class PostgresStore {
         balanceGNF: balance,
         duplicated: false,
       };
+    });
+  }
+
+  async attachDepositReference({ userId, depositId, reference }) {
+    const normalized = normalizePaymentReference(reference);
+    if (!normalized) {
+      throw new ApiError(
+        'invalid_reference',
+        'Identifiant de transaction Mobile Money invalide',
+      );
+    }
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        `select * from transactions
+          where id = $1 and user_id = $2
+          for update`,
+        [depositId, userId],
+      );
+      const row = found.rows[0];
+      if (!row) throw new ApiError('deposit_not_found', 'Dépôt inconnu', 404);
+      if (row.kind !== 'deposit') {
+        throw new ApiError('invalid_kind', 'Cette opération n’est pas un dépôt');
+      }
+      if (row.status !== 'pending') {
+        throw new ApiError('invalid_state', 'Ce dépôt a déjà été traité', 409);
+      }
+      if (row.reference) {
+        if (row.reference === normalized) return this._mapTransaction(row);
+        throw new ApiError(
+          'reference_locked',
+          'Une référence est déjà enregistrée pour ce dépôt',
+          409,
+        );
+      }
+
+      const reused = await client.query(
+        `select id from transactions
+          where kind = 'deposit' and reference = $1 and id <> $2
+          limit 1`,
+        [normalized, depositId],
+      );
+      if (reused.rowCount) {
+        throw new ApiError(
+          'duplicate_reference',
+          'Cet identifiant de transaction est déjà utilisé',
+          409,
+        );
+      }
+
+      try {
+        const updated = await client.query(
+          `update transactions set reference = $1 where id = $2 returning *`,
+          [normalized, depositId],
+        );
+        return this._mapTransaction(updated.rows[0]);
+      } catch (error) {
+        // Filet de sécurité si deux requêtes concurrentes passent le contrôle
+        // ci-dessus : l'index unique partiel refuse la seconde écriture.
+        if (error?.code === '23505') {
+          throw new ApiError(
+            'duplicate_reference',
+            'Cet identifiant de transaction est déjà utilisé',
+            409,
+          );
+        }
+        throw error;
+      }
     });
   }
 
@@ -1360,6 +2157,8 @@ class PostgresStore {
       rejectionReason: row.rejection_reason,
       submittedAt: row.submitted_at,
       reviewedAt: row.reviewed_at,
+      phone: row.phone ?? null,
+      displayName: row.display_name ?? null,
     };
   }
 
@@ -1444,12 +2243,15 @@ class PostgresStore {
     let where = '';
     if (status) {
       values.push(status);
-      where = 'where status = $1';
+      where = 'where k.status = $1';
     }
     values.push(Math.max(1, Math.min(Number(limit) || 100, 200)));
     const result = await this.pool.query(
-      `select * from kyc_submissions ${where}
-        order by submitted_at asc
+      `select k.*, u.phone, u.display_name
+         from kyc_submissions k
+         join users u on u.id = k.user_id
+         ${where}
+        order by k.submitted_at asc
         limit $${values.length}`,
       values,
     );
@@ -1699,6 +2501,296 @@ class PostgresStore {
         },
         balanceGNF: wallet,
         duplicated: false,
+      };
+    });
+  }
+
+  // --- Administration des tournois ---------------------------------------
+
+  async createTournament(input) {
+    const fields = validateTournamentFields(input, { requireName: true });
+    const id = newId('tournament');
+    const result = await this.pool.query(
+      `insert into tournaments
+         (id, name, game, format, entry_fee_gnf, max_players, rounds,
+          move_time_ms, status, prize_pool_gnf, starts_at)
+       values ($1, $2, $3, $4, $5::bigint, $6, $7, $8, 'open', $9::bigint, $10)
+       returning *`,
+      [
+        id,
+        fields.name,
+        fields.game,
+        fields.format,
+        fields.entryFeeGnf,
+        fields.maxPlayers,
+        fields.rounds,
+        fields.moveTimeMs,
+        fields.prizePoolGnf,
+        fields.startsAt,
+      ],
+    );
+    return this._mapTournament(result.rows[0], 0);
+  }
+
+  async updateTournament(tournamentId, input) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from tournaments where id = $1 for update',
+        [tournamentId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      }
+      const current = this._mapTournament(found.rows[0], 0);
+      const fields = validateTournamentFields(input, { requireName: false });
+
+      if (input?.status !== undefined) {
+        const status = String(input.status);
+        if (!TOURNAMENT_EDITABLE_STATUSES.has(status)) {
+          throw new ApiError(
+            'invalid_status',
+            'Utilisez la clôture ou l’annulation pour terminer un tournoi',
+          );
+        }
+        fields.status = status;
+      }
+      if (Object.keys(fields).length === 0) {
+        throw new ApiError('no_changes', 'Aucune modification fournie');
+      }
+
+      const count = await client.query(
+        'select count(*) as total from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+      const players = Number(count.rows[0].total);
+      if (
+        players > 0 &&
+        ((fields.entryFeeGnf !== undefined &&
+          fields.entryFeeGnf !== current.entryFeeGnf) ||
+          (fields.maxPlayers !== undefined && fields.maxPlayers < players))
+      ) {
+        throw new ApiError(
+          'tournament_started',
+          'Les inscriptions ont commencé : frais et capacité ne sont plus modifiables',
+          409,
+        );
+      }
+
+      const columns = {
+        name: 'name',
+        game: 'game',
+        format: 'format',
+        entryFeeGnf: 'entry_fee_gnf',
+        maxPlayers: 'max_players',
+        rounds: 'rounds',
+        moveTimeMs: 'move_time_ms',
+        prizePoolGnf: 'prize_pool_gnf',
+        startsAt: 'starts_at',
+        status: 'status',
+      };
+      const values = [];
+      const sets = [];
+      for (const [key, column] of Object.entries(columns)) {
+        if (fields[key] === undefined) continue;
+        values.push(fields[key]);
+        sets.push(`${column} = $${values.length}`);
+      }
+      values.push(tournamentId);
+      const updated = await client.query(
+        `update tournaments set ${sets.join(', ')}
+          where id = $${values.length}
+          returning *`,
+        values,
+      );
+      return this._mapTournament(updated.rows[0], players);
+    });
+  }
+
+  async listTournamentEntries(tournamentId) {
+    const tournament = await this.pool.query(
+      'select id from tournaments where id = $1',
+      [tournamentId],
+    );
+    if (!tournament.rowCount) {
+      throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    }
+    const result = await this.pool.query(
+      `select te.user_id, te.paid_transaction_id, te.created_at,
+              u.display_name, u.phone,
+              coalesce(w.balance_gnf, 0) as balance_gnf
+         from tournament_entries te
+         join users u on u.id = te.user_id
+         left join wallets w on w.user_id = te.user_id
+        where te.tournament_id = $1
+        order by te.created_at asc`,
+      [tournamentId],
+    );
+    const kyc = await this.pool.query(
+      'select user_id, status, submitted_at from kyc_submissions order by submitted_at asc',
+    );
+    const latestKyc = new Map();
+    for (const row of kyc.rows) latestKyc.set(row.user_id, row.status);
+
+    return result.rows.map((row) => ({
+      userId: row.user_id,
+      displayName: row.display_name,
+      phone: row.phone,
+      balanceGNF: Number(row.balance_gnf),
+      kycStatus: latestKyc.get(row.user_id) ?? 'not_submitted',
+      paidTransactionId: row.paid_transaction_id,
+      joinedAt: row.created_at,
+    }));
+  }
+
+  async settleTournament(tournamentId, { winners } = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from tournaments where id = $1 for update',
+        [tournamentId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      }
+      const row = found.rows[0];
+      const tournament = this._mapTournament(row, 0);
+      if (tournament.status === 'finished') {
+        throw new ApiError('tournament_finished', 'Tournoi déjà clôturé', 409);
+      }
+      if (tournament.status === 'cancelled') {
+        throw new ApiError('tournament_cancelled', 'Tournoi annulé', 409);
+      }
+      if (!Array.isArray(winners) || winners.length === 0) {
+        throw new ApiError('invalid_winners', 'Indiquez au moins un gagnant');
+      }
+
+      const entries = await client.query(
+        'select user_id from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+      const registered = new Set(entries.rows.map((entry) => entry.user_id));
+      const seen = new Set();
+      let totalPaidGNF = 0;
+      for (const winner of winners) {
+        const userId = String(winner?.userId ?? '');
+        const amountGNF = Number(winner?.amountGNF);
+        if (!userId || seen.has(userId)) {
+          throw new ApiError('invalid_winners', 'Gagnant en double ou identifiant manquant');
+        }
+        if (!Number.isSafeInteger(amountGNF) || amountGNF <= 0) {
+          throw new ApiError('invalid_prize', 'Montant du prix invalide');
+        }
+        if (!registered.has(userId)) {
+          throw new ApiError(
+            'player_not_registered',
+            'Un gagnant ne participe pas à ce tournoi',
+          );
+        }
+        seen.add(userId);
+        totalPaidGNF += amountGNF;
+      }
+      if (totalPaidGNF > tournament.prizePoolGnf) {
+        throw new ApiError(
+          'prize_exceeds_pool',
+          `La cagnotte disponible est de ${tournament.prizePoolGnf} GNF`,
+        );
+      }
+
+      const payouts = [];
+      for (const winner of winners) {
+        const userId = String(winner.userId);
+        const amountGNF = Number(winner.amountGNF);
+        const transactionId = newId('tx');
+        await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference, settled_at)
+           values ($1, $2, 'tournament_prize', $3::bigint, 'completed', $4, now())`,
+          [transactionId, userId, amountGNF, tournamentId],
+        );
+        await client.query(
+          'update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now() where user_id = $2',
+          [amountGNF, userId],
+        );
+        payouts.push({ userId, amountGNF, transactionId });
+      }
+      await client.query(
+        `update tournaments set status = 'finished' where id = $1`,
+        [tournamentId],
+      );
+      const count = await client.query(
+        'select count(*) as total from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+
+      return {
+        tournament: this._mapTournament(
+          { ...row, status: 'finished' },
+          Number(count.rows[0].total),
+        ),
+        payouts,
+        totalPaidGNF,
+        remainingPrizePoolGNF: tournament.prizePoolGnf - totalPaidGNF,
+      };
+    });
+  }
+
+  async cancelTournament(tournamentId) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from tournaments where id = $1 for update',
+        [tournamentId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      }
+      const row = found.rows[0];
+      if (row.status === 'finished') {
+        throw new ApiError('tournament_finished', 'Tournoi déjà clôturé', 409);
+      }
+      if (row.status === 'cancelled') {
+        throw new ApiError('tournament_cancelled', 'Tournoi déjà annulé', 409);
+      }
+
+      const entries = await client.query(
+        `select te.user_id, t.amount_gnf
+           from tournament_entries te
+           join transactions t on t.id = te.paid_transaction_id
+          where te.tournament_id = $1`,
+        [tournamentId],
+      );
+      const refunds = [];
+      let refundedGNF = 0;
+      for (const entry of entries.rows) {
+        const amountGNF = Math.abs(Number(entry.amount_gnf));
+        if (amountGNF <= 0) continue;
+        const transactionId = newId('tx');
+        await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference, settled_at)
+           values ($1, $2, 'entry_refund', $3::bigint, 'completed', $4, now())`,
+          [transactionId, entry.user_id, amountGNF, tournamentId],
+        );
+        await client.query(
+          'update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now() where user_id = $2',
+          [amountGNF, entry.user_id],
+        );
+        refundedGNF += amountGNF;
+        refunds.push({ userId: entry.user_id, amountGNF, transactionId });
+      }
+      await client.query(
+        `update tournaments set status = 'cancelled' where id = $1`,
+        [tournamentId],
+      );
+      const count = await client.query(
+        'select count(*) as total from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+      return {
+        tournament: this._mapTournament(
+          { ...row, status: 'cancelled' },
+          Number(count.rows[0].total),
+        ),
+        refunds,
+        refundedGNF,
       };
     });
   }

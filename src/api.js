@@ -7,6 +7,10 @@
 const express = require('express');
 const { ApiError } = require('./store');
 const casino = require('./casino');
+const {
+  depositInstructions,
+  publicPaymentConfig,
+} = require('./payments');
 
 function iso(value) {
   if (!value) return null;
@@ -22,6 +26,50 @@ function serializeTransaction(transaction) {
     reference: transaction.reference ?? null,
     createdAt: iso(transaction.createdAt),
     settledAt: iso(transaction.settledAt),
+  };
+}
+
+/** Vue administrateur : ajoute le joueur et les coordonnées Mobile Money. */
+function serializeAdminTransaction(transaction) {
+  return {
+    id: transaction.id,
+    userId: transaction.userId,
+    phone: transaction.phone ?? null,
+    displayName: transaction.displayName ?? null,
+    kind: transaction.kind,
+    amountGNF: transaction.amountGNF,
+    status: transaction.status,
+    operator: transaction.operator ?? null,
+    phoneNumber: transaction.phoneNumber ?? null,
+    reference: transaction.reference ?? null,
+    createdAt: iso(transaction.createdAt),
+    settledAt: iso(transaction.settledAt),
+  };
+}
+
+function serializePlayer(player) {
+  return {
+    id: player.id,
+    phone: player.phone,
+    displayName: player.displayName,
+    balanceGNF: player.balanceGNF,
+    kycStatus: player.kycStatus,
+    blocked: Boolean(player.blocked),
+    blockedReason: player.blockedReason ?? null,
+    blockedAt: iso(player.blockedAt),
+    createdAt: iso(player.createdAt),
+  };
+}
+
+function serializeTournamentEntry(entry) {
+  return {
+    userId: entry.userId,
+    displayName: entry.displayName,
+    phone: entry.phone,
+    balanceGNF: entry.balanceGNF,
+    kycStatus: entry.kycStatus,
+    paidTransactionId: entry.paidTransactionId ?? null,
+    joinedAt: iso(entry.joinedAt),
   };
 }
 
@@ -52,6 +100,7 @@ function serializeTournament(tournament) {
     status: tournament.status,
     prizePoolGNF: tournament.prizePoolGnf,
     startsAt: iso(tournament.startsAt),
+    createdAt: iso(tournament.createdAt),
   };
 }
 
@@ -60,6 +109,9 @@ function serializeKyc(submission) {
   if (!submission) return null;
   return {
     id: submission.id,
+    userId: submission.userId,
+    phone: submission.phone ?? null,
+    displayName: submission.displayName ?? null,
     status: submission.status,
     fullName: submission.fullName,
     dateOfBirth: submission.dateOfBirth,
@@ -97,6 +149,13 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
           success: false,
           error: 'Authentification requise',
           code: 'unauthorized',
+        });
+      }
+      if (user.blocked) {
+        return res.status(403).json({
+          success: false,
+          error: 'Ce compte est bloqué. Contactez le support.',
+          code: 'account_blocked',
         });
       }
       req.user = user;
@@ -223,6 +282,14 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
+  // --- Paiements Mobile Money ---------------------------------------------
+
+  // Configuration publique : numéros marchands et disponibilité du code
+  // USSD. Aucun secret n'y figure.
+  router.get('/payments/config', (req, res) => {
+    res.json({ success: true, ...publicPaymentConfig() });
+  });
+
   // --- Portefeuille -------------------------------------------------------
 
   router.get('/wallet/:userId', requireAuth, requireSelf, async (req, res, next) => {
@@ -262,11 +329,36 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
         success: true,
         status: result.transaction.status,
         transactionId: result.transaction.id,
+        reference: result.transaction.reference ?? null,
         newBalanceGNF: result.balanceGNF,
         duplicated: result.duplicated,
+        payment: depositInstructions({
+          operator: result.transaction.operator,
+          amountGNF: result.transaction.amountGNF,
+        }),
         message: result.duplicated
           ? 'Ce dépôt a déjà été enregistré'
-          : 'Dépôt enregistré : en attente de confirmation du paiement Mobile Money',
+          : 'Dépôt enregistré : effectuez le transfert Mobile Money puis indiquez l’identifiant de la transaction',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/wallet/deposits/:id/reference', requireAuth, async (req, res, next) => {
+    try {
+      const transaction = await store.attachDepositReference({
+        userId: req.user.id,
+        depositId: req.params.id,
+        reference: req.body?.reference,
+      });
+      res.json({
+        success: true,
+        status: transaction.status,
+        transactionId: transaction.id,
+        reference: transaction.reference,
+        message:
+          'Référence enregistrée. Un administrateur va vérifier le paiement avant de créditer votre compte.',
       });
     } catch (error) {
       next(error);
@@ -486,6 +578,151 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
         kycStatus: submission.status,
         submission: serializeKyc(submission),
         message: 'Dossier rejeté',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- Administration : tableau de bord et joueurs ------------------------
+
+  router.get('/admin/stats', requireAdmin, async (req, res, next) => {
+    try {
+      const stats = await store.getAdminStats();
+      res.json({ success: true, stats });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/transactions', requireAdmin, async (req, res, next) => {
+    try {
+      const status = ['pending', 'completed', 'cancelled'].includes(req.query.status)
+        ? req.query.status
+        : null;
+      const transactions = await store.listAllTransactions({
+        status,
+        kind: req.query.kind || null,
+        userId: req.query.userId || null,
+        limit: req.query.limit,
+      });
+      res.json({
+        success: true,
+        transactions: transactions.map(serializeAdminTransaction),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/players', requireAdmin, async (req, res, next) => {
+    try {
+      const players = await store.listPlayers({
+        search: req.query.search || null,
+        limit: req.query.limit,
+      });
+      res.json({ success: true, players: players.map(serializePlayer) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/admin/players/:id/block', requireAdmin, async (req, res, next) => {
+    try {
+      const player = await store.setPlayerBlocked(req.params.id, {
+        blocked: true,
+        reason: req.body?.reason,
+      });
+      res.json({
+        success: true,
+        player: serializePlayer(player),
+        message: 'Compte bloqué',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/admin/players/:id/unblock', requireAdmin, async (req, res, next) => {
+    try {
+      const player = await store.setPlayerBlocked(req.params.id, { blocked: false });
+      res.json({
+        success: true,
+        player: serializePlayer(player),
+        message: 'Compte débloqué',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- Administration : tournois -----------------------------------------
+
+  router.post('/admin/tournaments', requireAdmin, async (req, res, next) => {
+    try {
+      const tournament = await store.createTournament(req.body ?? {});
+      res.status(201).json({
+        success: true,
+        tournament: serializeTournament(tournament),
+        message: 'Tournoi créé',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.patch('/admin/tournaments/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const tournament = await store.updateTournament(req.params.id, req.body ?? {});
+      res.json({
+        success: true,
+        tournament: serializeTournament(tournament),
+        message: 'Tournoi mis à jour',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/tournaments/:id/entries', requireAdmin, async (req, res, next) => {
+    try {
+      const entries = await store.listTournamentEntries(req.params.id);
+      res.json({
+        success: true,
+        entries: entries.map(serializeTournamentEntry),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/admin/tournaments/:id/settle', requireAdmin, async (req, res, next) => {
+    try {
+      const result = await store.settleTournament(req.params.id, {
+        winners: Array.isArray(req.body?.winners) ? req.body.winners : [],
+      });
+      res.json({
+        success: true,
+        tournament: serializeTournament(result.tournament),
+        payouts: result.payouts,
+        totalPaidGNF: result.totalPaidGNF,
+        remainingPrizePoolGNF: result.remainingPrizePoolGNF,
+        message: 'Tournoi clôturé et prix versés',
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/admin/tournaments/:id/cancel', requireAdmin, async (req, res, next) => {
+    try {
+      const result = await store.cancelTournament(req.params.id);
+      res.json({
+        success: true,
+        tournament: serializeTournament(result.tournament),
+        refunds: result.refunds,
+        refundedGNF: result.refundedGNF,
+        message: 'Tournoi annulé et inscriptions remboursées',
       });
     } catch (error) {
       next(error);

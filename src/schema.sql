@@ -18,6 +18,15 @@ create table if not exists wallets (
   updated_at   timestamptz not null default now()
 );
 
+-- Blocage administratif d'un compte. La ligne existe tant que le compte est
+-- bloqué ; la suppression de la ligne le réactive. L'historique des mouvements
+-- reste intact, seul l'accès au compte est suspendu.
+create table if not exists player_blocks (
+  user_id      text primary key references users(id) on delete cascade,
+  reason       text,
+  blocked_at   timestamptz not null default now()
+);
+
 -- Journal des mouvements. Chaque modification de solde a sa ligne ici :
 -- le solde est un cache, le journal est la vérité comptable.
 create table if not exists transactions (
@@ -39,6 +48,13 @@ create table if not exists transactions (
 
 create index if not exists transactions_user_idx
   on transactions (user_id, created_at desc);
+
+-- Un identifiant de transaction Mobile Money ne peut servir qu'à un seul
+-- dépôt. L'index est partiel : les autres mouvements (pari, tournoi) peuvent
+-- réutiliser leur propre référence interne.
+create unique index if not exists transactions_deposit_reference_unique
+  on transactions (reference)
+  where kind = 'deposit' and reference is not null;
 
 -- Paris de casino et de courses virtuelles. La ligne `transactions` garde le
 -- mouvement net du portefeuille ; cette table garde le détail du tirage et la
