@@ -1,13 +1,21 @@
 {
   "name": "winnerlife-backend",
-  "version": "1.0.0",
-  "description": "WinnerLife Authoritative Backend for 3D Multiplayer Tournaments & Betting",
+  "version": "1.1.0",
+  "description": "Backend WinnerLife : portefeuille GNF, tournois de dames 10×10 et temps réel",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "express": "^4.19.2",
+    "pg": "^8.12.0",
     "socket.io": "^4.7.5"
+  },
+  "devDependencies": {
+    "pg-mem": "^3.0.3"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
