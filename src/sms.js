@@ -122,6 +122,10 @@ function createOrangeSender(config, { fetchImpl, timeoutMs }) {
     'ORANGE_SMS_CLIENT_SECRET',
   );
   const sender = requireConfig(config.sender, 'ORANGE_SMS_SENDER');
+  const senderName = requireConfig(
+    config.senderName,
+    'ORANGE_SMS_SENDER_NAME',
+  );
   const tokenUrl = config.tokenUrl || 'https://api.orange.com/oauth/v3/token';
   const apiUrl =
     config.apiUrl || 'https://api.orange.com/smsmessaging/v1/outbound';
@@ -182,6 +186,7 @@ function createOrangeSender(config, { fetchImpl, timeoutMs }) {
               outboundSMSMessageRequest: {
                 address: `tel:${to}`,
                 senderAddress,
+                senderName,
                 outboundSMSTextMessage: { message },
               },
             }),
@@ -321,6 +326,7 @@ function createSmsSenderFromEnv(env = process.env) {
       clientId: env.ORANGE_SMS_CLIENT_ID,
       clientSecret: env.ORANGE_SMS_CLIENT_SECRET,
       sender: env.ORANGE_SMS_SENDER,
+      senderName: env.ORANGE_SMS_SENDER_NAME,
       tokenUrl: env.ORANGE_SMS_TOKEN_URL,
       apiUrl: env.ORANGE_SMS_API_URL,
     },
