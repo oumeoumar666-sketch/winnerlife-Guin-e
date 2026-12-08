@@ -162,6 +162,33 @@ create table if not exists login_codes (
 create index if not exists login_codes_phone_idx
   on login_codes (phone, created_at desc);
 
+-- Journal d'audit des actions d'administration. Il est en ajout seul :
+-- aucune route ne le modifie ni ne le supprime. `details` garde une trace
+-- utile (montants, motif, identifiants) sans jamais stocker le jeton admin.
+create table if not exists admin_audit_log (
+  id           text primary key,
+  actor        text not null,
+  action       text not null,
+  target_type  text,
+  target_id    text,
+  method       text not null,
+  path         text not null,
+  status_code  int not null,
+  details      jsonb,
+  ip           text,
+  user_agent   text,
+  created_at   timestamptz not null default now()
+);
+
+create index if not exists admin_audit_created_idx
+  on admin_audit_log (created_at desc);
+
+create index if not exists admin_audit_action_idx
+  on admin_audit_log (action, created_at desc);
+
+create index if not exists admin_audit_target_idx
+  on admin_audit_log (target_type, target_id, created_at desc);
+
 -- Tournoi de dames par défaut, pour que l'app ait quelque chose à afficher.
 insert into tournaments (id, name, game, format, entry_fee_gnf, max_players, rounds, move_time_ms, status)
 values ('dames_tournoi_1', 'Dames 10×10 — Tournoi Pro', 'draughts10', 'swiss', 10000, 32, 5, 60000, 'open')

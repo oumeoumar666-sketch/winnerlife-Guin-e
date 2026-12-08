@@ -13,7 +13,7 @@ const MTN_MONEY = 'MTN Mobile Money';
 
 // Numéro marchand Orange Money utilisé par défaut. Il peut être remplacé par
 // la variable d'environnement ORANGE_MERCHANT_NUMBER sans reconstruire l'API.
-const DEFAULT_ORANGE_MERCHANT = '610828649';
+const DEFAULT_ORANGE_MERCHANT = '625339916';
 
 // Un identifiant Orange Money contient des lettres, des chiffres et parfois
 // des séparateurs. On refuse les espaces, les symboles et les valeurs trop

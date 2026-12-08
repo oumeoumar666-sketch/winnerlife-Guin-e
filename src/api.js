@@ -7,6 +7,7 @@
 const express = require('express');
 const { ApiError } = require('./store');
 const casino = require('./casino');
+const { loginSmsMessage } = require('./sms');
 const {
   depositInstructions,
   publicPaymentConfig,
@@ -128,13 +129,38 @@ function idempotencyKeyOf(req) {
   return req.get('idempotency-key') ?? req.body?.idempotencyKey ?? null;
 }
 
+/** Entrée du journal d'audit : jamais le jeton, seulement son porteur déclaré. */
+function serializeAuditEntry(entry) {
+  return {
+    id: entry.id,
+    actor: entry.actor,
+    action: entry.action,
+    targetType: entry.targetType ?? null,
+    targetId: entry.targetId ?? null,
+    method: entry.method,
+    path: entry.path,
+    statusCode: entry.statusCode,
+    details: entry.details ?? null,
+    ip: entry.ip ?? null,
+    userAgent: entry.userAgent ?? null,
+    createdAt: iso(entry.createdAt),
+  };
+}
+
 /**
  * @param {object} options
  * @param {object} options.store      couche de données (MemoryStore ou PostgresStore)
  * @param {string|null} options.adminToken jeton des routes d'administration
- * @param {boolean} options.exposeCodes   renvoyer le code SMS dans la réponse (dev)
+ * @param {boolean} options.exposeCodes   option réservée aux tests du backend
+ * @param {object|null} options.sms       expéditeur SMS (null = non configuré)
  */
-function createApi({ store, adminToken = null, exposeCodes = false }) {
+function createApi({
+  store,
+  adminToken = null,
+  exposeCodes = false,
+  devCodes = false,
+  sms = null,
+}) {
   const router = express.Router();
 
   const requireAuth = async (req, res, next) => {
@@ -194,11 +220,83 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     return next();
   };
 
+  const adminActor = (req) => {
+    // L'en-tête HTTP est limité à l'ASCII : l'application l'envoie encodé en
+    // pourcentage, ce qui préserve les accents. Un client qui envoie du texte
+    // brut reste accepté.
+    const raw = String(req.get('x-admin-actor') ?? '').trim();
+    let declared = raw;
+    if (raw.includes('%')) {
+      try {
+        declared = decodeURIComponent(raw);
+      } catch {
+        declared = raw;
+      }
+    }
+    return [...(declared || 'admin')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')]
+      .slice(0, 80)
+      .join('');
+  };
+
+  /**
+   * Prépare une entrée d'audit pour une route d'administration. La route doit
+   * appeler `recordAudit` avant d'envoyer sa réponse : une confirmation ne peut
+   * pas réussir sans trace. Le gestionnaire d'erreurs écrit aussi les échecs.
+   */
+  const auditAdmin = (
+    action,
+    targetType,
+    {
+      targetId = (req) => req.params?.id ?? null,
+      details = null,
+    } = {},
+  ) => {
+    return (req, res, next) => {
+      res.locals.audit = {
+        action,
+        targetType,
+        targetId: targetId(req) ?? null,
+        actor: adminActor(req),
+        details,
+      };
+      next();
+    };
+  };
+
+  const recordAudit = async (
+    req,
+    res,
+    { details = undefined, statusCode = undefined } = {},
+  ) => {
+    const meta = res.locals.audit;
+    if (!meta) return null;
+    try {
+      return await store.recordAdminAudit({
+        actor: meta.actor,
+        action: meta.action,
+        targetType: meta.targetType,
+        targetId: meta.targetId,
+        method: req.method,
+        path: req.originalUrl,
+        statusCode: statusCode ?? res.statusCode,
+        details: details === undefined ? meta.details : details,
+        ip: req.ip ?? null,
+        userAgent: req.get('user-agent') ?? null,
+      });
+    } catch (error) {
+      // Le journal ne doit jamais bloquer une opération métier déjà validée.
+      console.error('[audit] écriture impossible :', error.message);
+      return null;
+    }
+  };
+
   router.get('/health', (req, res) => {
     res.json({
       success: true,
       storage: store.constructor.name,
-      devCodes: exposeCodes,
+      sms: sms?.name ?? 'none',
+      devCodes,
       time: new Date().toISOString(),
     });
   });
@@ -207,18 +305,59 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
 
   router.post('/auth/request-code', async (req, res, next) => {
     try {
+      const realSender = sms && sms.name !== 'dev' ? sms : null;
+      if (!realSender && !exposeCodes) {
+        // Échec fermé : sans fournisseur réel, on n'invente pas un code que le
+        // joueur ne pourrait jamais recevoir.
+        return res.status(503).json({
+          success: false,
+          error: 'Envoi de SMS indisponible. Réessayez plus tard.',
+          code: 'sms_unavailable',
+        });
+      }
+
       const { phone, code } = await store.requestLoginCode(req.body?.phone);
+
+      if (realSender) {
+        try {
+          await realSender.send({ to: phone, message: loginSmsMessage(code) });
+        } catch (error) {
+          // Le détail technique reste dans les logs serveur : la réponse au
+          // joueur ne doit pas révéler la configuration du fournisseur.
+          console.error('[sms] envoi impossible :', error.message);
+          return res.status(502).json({
+            success: false,
+            error: 'Le SMS n’a pas pu être envoyé. Réessayez dans un instant.',
+            code: 'sms_send_failed',
+          });
+        }
+      }
+
+      // L'espace de gestion reçoit une trace de la demande, jamais le code ni
+      // le numéro complet. La notification est visible dans le journal admin.
+      try {
+        await store.recordAdminAudit({
+          actor: 'système',
+          action: 'auth.sms_requested',
+          targetType: 'auth',
+          targetId: `${phone.slice(0, 3)}•••${phone.slice(-2)}`,
+          method: 'POST',
+          path: '/auth/request-code',
+          statusCode: 200,
+          details: { phone: `${phone.slice(0, 3)}•••${phone.slice(-2)}`, channel: 'SMS' },
+        });
+      } catch (error) {
+        console.error('[audit] notification SMS impossible :', error.message);
+      }
+
       const response = {
         success: true,
         phone,
-        message: 'Code envoyé par SMS',
+        message: realSender
+          ? 'Code envoyé par SMS'
+          : 'Mode test backend',
       };
-      // Hors production, ou sans fournisseur SMS configuré, le code revient
-      // dans la réponse pour pouvoir tester l'application.
-      if (exposeCodes) {
-        response.devCode = code;
-        response.message = 'Mode développement : code affiché dans la réponse';
-      }
+      if (exposeCodes && !realSender) response.devCode = code;
       res.json(response);
     } catch (error) {
       next(error);
@@ -493,9 +632,17 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
 
   // --- Administration (confirmation des paiements Mobile Money) -----------
 
-  router.post('/admin/transactions/:id/confirm', requireAdmin, async (req, res, next) => {
+  router.post('/admin/transactions/:id/confirm', requireAdmin, auditAdmin('transaction.confirm', 'transaction'), async (req, res, next) => {
     try {
       const result = await store.confirmTransaction(req.params.id);
+      await recordAudit(req, res, {
+        details: {
+          kind: result.transaction.kind,
+          amountGNF: result.transaction.amountGNF,
+          status: result.transaction.status,
+          newBalanceGNF: result.balanceGNF,
+        },
+      });
       res.json({
         success: true,
         transaction: serializeTransaction(result.transaction),
@@ -506,9 +653,17 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/transactions/:id/cancel', requireAdmin, async (req, res, next) => {
+  router.post('/admin/transactions/:id/cancel', requireAdmin, auditAdmin('transaction.cancel', 'transaction'), async (req, res, next) => {
     try {
       const result = await store.cancelTransaction(req.params.id);
+      await recordAudit(req, res, {
+        details: {
+          kind: result.transaction.kind,
+          amountGNF: result.transaction.amountGNF,
+          status: result.transaction.status,
+          newBalanceGNF: result.balanceGNF,
+        },
+      });
       res.json({
         success: true,
         transaction: serializeTransaction(result.transaction),
@@ -539,9 +694,12 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.get('/admin/kyc/:id/document', requireAdmin, async (req, res, next) => {
+  router.get('/admin/kyc/:id/document', requireAdmin, auditAdmin('kyc.document.view', 'kyc'), async (req, res, next) => {
     try {
       const document = await store.getKycDocument(req.params.id);
+      await recordAudit(req, res, {
+        details: { mimeType: document.mimeType, bytes: document.data?.length ?? 0 },
+      });
       res.set('Content-Type', document.mimeType);
       res.set('Content-Disposition', 'inline; filename="piece-identite"');
       res.set('Cache-Control', 'private, no-store');
@@ -551,10 +709,13 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/kyc/:id/verify', requireAdmin, async (req, res, next) => {
+  router.post('/admin/kyc/:id/verify', requireAdmin, auditAdmin('kyc.verify', 'kyc'), async (req, res, next) => {
     try {
       const submission = await store.reviewKyc(req.params.id, {
         decision: 'verified',
+      });
+      await recordAudit(req, res, {
+        details: { status: submission.status, userId: submission.userId ?? null },
       });
       res.json({
         success: true,
@@ -567,11 +728,18 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/kyc/:id/reject', requireAdmin, async (req, res, next) => {
+  router.post('/admin/kyc/:id/reject', requireAdmin, auditAdmin('kyc.reject', 'kyc'), async (req, res, next) => {
     try {
       const submission = await store.reviewKyc(req.params.id, {
         decision: 'rejected',
         reason: req.body?.reason,
+      });
+      await recordAudit(req, res, {
+        details: {
+          status: submission.status,
+          userId: submission.userId ?? null,
+          reason: submission.rejectionReason ?? null,
+        },
       });
       res.json({
         success: true,
@@ -627,11 +795,14 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/players/:id/block', requireAdmin, async (req, res, next) => {
+  router.post('/admin/players/:id/block', requireAdmin, auditAdmin('player.block', 'player'), async (req, res, next) => {
     try {
       const player = await store.setPlayerBlocked(req.params.id, {
         blocked: true,
         reason: req.body?.reason,
+      });
+      await recordAudit(req, res, {
+        details: { reason: player.blockedReason ?? null, blocked: player.blocked },
       });
       res.json({
         success: true,
@@ -643,9 +814,10 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/players/:id/unblock', requireAdmin, async (req, res, next) => {
+  router.post('/admin/players/:id/unblock', requireAdmin, auditAdmin('player.unblock', 'player'), async (req, res, next) => {
     try {
       const player = await store.setPlayerBlocked(req.params.id, { blocked: false });
+      await recordAudit(req, res, { details: { blocked: false } });
       res.json({
         success: true,
         player: serializePlayer(player),
@@ -656,11 +828,82 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
+  router.post(
+    '/admin/players/:id/send-login-code',
+    requireAdmin,
+    auditAdmin('auth.sms_sent', 'auth', {
+      targetId: (req) => req.params.id,
+    }),
+    async (req, res, next) => {
+      try {
+        const matches = await store.listPlayers({ search: req.params.id, limit: 100 });
+        const player = matches.find((candidate) => candidate.id === req.params.id);
+        if (!player) {
+          return res.status(404).json({
+            success: false,
+            error: 'Joueur introuvable',
+            code: 'user_not_found',
+          });
+        }
+        if (player.blocked) {
+          return res.status(403).json({
+            success: false,
+            error: 'Ce compte est bloqué.',
+            code: 'account_blocked',
+          });
+        }
+        const realSender = sms && sms.name !== 'dev' ? sms : null;
+        if (!realSender) {
+          return res.status(503).json({
+            success: false,
+            error: 'Envoi de SMS indisponible. Configurez un fournisseur SMS.',
+            code: 'sms_unavailable',
+          });
+        }
+
+        const { phone, code } = await store.requestLoginCode(player.phone);
+        try {
+          await realSender.send({ to: phone, message: loginSmsMessage(code) });
+        } catch (error) {
+          console.error('[sms] envoi admin impossible :', error.message);
+          return res.status(502).json({
+            success: false,
+            error: 'Le SMS n’a pas pu être envoyé. Réessayez plus tard.',
+            code: 'sms_send_failed',
+          });
+        }
+
+        await recordAudit(req, res, {
+          details: {
+            phone: `${phone.slice(0, 3)}•••${phone.slice(-2)}`,
+            channel: 'SMS',
+            codeExposed: false,
+          },
+        });
+        res.json({
+          success: true,
+          message: `Code envoyé par SMS à ${phone.slice(0, 3)}•••${phone.slice(-2)}`,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   // --- Administration : tournois -----------------------------------------
 
-  router.post('/admin/tournaments', requireAdmin, async (req, res, next) => {
+  router.post('/admin/tournaments', requireAdmin, auditAdmin('tournament.create', 'tournament'), async (req, res, next) => {
     try {
       const tournament = await store.createTournament(req.body ?? {});
+      await recordAudit(req, res, {
+        statusCode: 201,
+        details: {
+          name: tournament.name,
+          game: tournament.game,
+          entryFeeGNF: tournament.entryFeeGnf,
+          prizePoolGNF: tournament.prizePoolGnf,
+        },
+      });
       res.status(201).json({
         success: true,
         tournament: serializeTournament(tournament),
@@ -671,9 +914,15 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.patch('/admin/tournaments/:id', requireAdmin, async (req, res, next) => {
+  router.patch('/admin/tournaments/:id', requireAdmin, auditAdmin('tournament.update', 'tournament'), async (req, res, next) => {
     try {
       const tournament = await store.updateTournament(req.params.id, req.body ?? {});
+      await recordAudit(req, res, {
+        details: {
+          fields: Object.keys(req.body ?? {}),
+          status: tournament.status,
+        },
+      });
       res.json({
         success: true,
         tournament: serializeTournament(tournament),
@@ -696,10 +945,17 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/tournaments/:id/settle', requireAdmin, async (req, res, next) => {
+  router.post('/admin/tournaments/:id/settle', requireAdmin, auditAdmin('tournament.settle', 'tournament'), async (req, res, next) => {
     try {
       const result = await store.settleTournament(req.params.id, {
         winners: Array.isArray(req.body?.winners) ? req.body.winners : [],
+      });
+      await recordAudit(req, res, {
+        details: {
+          winners: Array.isArray(req.body?.winners) ? req.body.winners.length : 0,
+          totalPaidGNF: result.totalPaidGNF,
+          remainingPrizePoolGNF: result.remainingPrizePoolGNF,
+        },
       });
       res.json({
         success: true,
@@ -714,9 +970,15 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
-  router.post('/admin/tournaments/:id/cancel', requireAdmin, async (req, res, next) => {
+  router.post('/admin/tournaments/:id/cancel', requireAdmin, auditAdmin('tournament.cancel', 'tournament'), async (req, res, next) => {
     try {
       const result = await store.cancelTournament(req.params.id);
+      await recordAudit(req, res, {
+        details: {
+          refunds: Array.isArray(result.refunds) ? result.refunds.length : 0,
+          refundedGNF: result.refundedGNF,
+        },
+      });
       res.json({
         success: true,
         tournament: serializeTournament(result.tournament),
@@ -729,11 +991,40 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
     }
   });
 
+  // --- Administration : journal d'audit -----------------------------------
+
+  router.get('/admin/audit', requireAdmin, auditAdmin('audit.view', 'audit'), async (req, res, next) => {
+    try {
+      const entries = await store.listAdminAudit({
+        action: req.query.action || null,
+        targetType: req.query.targetType || null,
+        targetId: req.query.targetId || null,
+        limit: req.query.limit,
+        before: req.query.before || null,
+      });
+      await recordAudit(req, res, {
+        details: {
+          action: req.query.action || null,
+          targetType: req.query.targetType || null,
+          targetId: req.query.targetId || null,
+          count: entries.length,
+        },
+      });
+      res.json({ success: true, entries: entries.map(serializeAuditEntry) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
   // --- Erreurs ------------------------------------------------------------
 
   // eslint-disable-next-line no-unused-vars
-  router.use((error, req, res, next) => {
+  router.use(async (error, req, res, next) => {
     if (error?.type === 'entity.parse.failed') {
+      await recordAudit(req, res, {
+        statusCode: 400,
+        details: { error: { code: 'invalid_json', message: 'Corps JSON invalide' } },
+      });
       return res.status(400).json({
         success: false,
         error: 'Corps de requête JSON invalide',
@@ -741,12 +1032,20 @@ function createApi({ store, adminToken = null, exposeCodes = false }) {
       });
     }
     if (error instanceof ApiError) {
+      await recordAudit(req, res, {
+        statusCode: error.httpStatus,
+        details: { error: { code: error.code, message: error.message } },
+      });
       return res.status(error.httpStatus).json({
         success: false,
         error: error.message,
         code: error.code,
       });
     }
+    await recordAudit(req, res, {
+      statusCode: 500,
+      details: { error: { code: 'internal_error', message: 'Erreur interne' } },
+    });
     console.error('[API] erreur inattendue:', error);
     return res.status(500).json({
       success: false,

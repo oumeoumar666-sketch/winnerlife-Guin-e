@@ -72,6 +72,11 @@ function hashCode(phone, code) {
 const CODE_TTL_MS = 5 * 60 * 1000;
 const CODE_COOLDOWN_MS = 60 * 1000;
 
+// Le journal d'audit en mémoire est borné : en production, PostgreSQL conserve
+// l'historique complet. En développement, 5 000 entrées suffisent à contrôler.
+const ADMIN_AUDIT_MAX_MEMORY = 5000;
+const ADMIN_AUDIT_MAX_LIMIT = 500;
+
 function displayNameFor(phone) {
   return `Joueur ${phone.slice(-4)}`;
 }
@@ -367,6 +372,7 @@ class MemoryStore {
     this.kycSubmissions = new Map();
     this.loginCodes = new Map();
     this.blockedPlayers = new Map();
+    this.adminAudit = [];
     if (seed) this._seedTournament();
   }
 
@@ -648,6 +654,61 @@ class MemoryStore {
         (a, b) => b.depositsGNF - a.depositsGNF,
       ),
     };
+  }
+
+  // --- Journal d'audit ----------------------------------------------------
+
+  async recordAdminAudit({
+    actor,
+    action,
+    targetType = null,
+    targetId = null,
+    method,
+    path,
+    statusCode,
+    details = null,
+    ip = null,
+    userAgent = null,
+  }) {
+    const entry = {
+      id: newId('audit'),
+      actor: String(actor ?? 'admin').trim().slice(0, 80) || 'admin',
+      action: String(action ?? '').trim().slice(0, 80),
+      targetType: targetType ? String(targetType).slice(0, 40) : null,
+      targetId: targetId ? String(targetId).slice(0, 120) : null,
+      method: String(method ?? 'GET').toUpperCase().slice(0, 10),
+      path: String(path ?? '').slice(0, 300),
+      statusCode: Number.isInteger(Number(statusCode)) ? Number(statusCode) : 0,
+      details: details ?? null,
+      ip: ip ? String(ip).slice(0, 80) : null,
+      userAgent: userAgent ? String(userAgent).slice(0, 300) : null,
+      createdAt: new Date(this.clock()),
+    };
+    this.adminAudit.unshift(entry);
+    if (this.adminAudit.length > ADMIN_AUDIT_MAX_MEMORY) {
+      this.adminAudit.length = ADMIN_AUDIT_MAX_MEMORY;
+    }
+    return entry;
+  }
+
+  async listAdminAudit({
+    action = null,
+    targetType = null,
+    targetId = null,
+    limit = 100,
+    before = null,
+  } = {}) {
+    const beforeTime = before ? new Date(before).getTime() : null;
+    const hasBefore = beforeTime !== null && !Number.isNaN(beforeTime);
+    return this.adminAudit
+      .filter((entry) => {
+        if (action && entry.action !== action) return false;
+        if (targetType && entry.targetType !== targetType) return false;
+        if (targetId && entry.targetId !== targetId) return false;
+        if (hasBefore && entry.createdAt.getTime() >= beforeTime) return false;
+        return true;
+      })
+      .slice(0, clampLimit(limit, 100, ADMIN_AUDIT_MAX_LIMIT));
   }
 
   /**
@@ -1709,6 +1770,120 @@ class PostgresStore {
       totalVolumeGNF: casinoStakesGNF + entryFeesGNF,
       commissionGNF: casinoRevenueGNF + entryFeesGNF - prizesPaidGNF,
       operators,
+    };
+  }
+
+  // --- Journal d'audit ----------------------------------------------------
+
+  async recordAdminAudit({
+    actor,
+    action,
+    targetType = null,
+    targetId = null,
+    method,
+    path,
+    statusCode,
+    details = null,
+    ip = null,
+    userAgent = null,
+  }) {
+    const id = newId('audit');
+    const result = await this.pool.query(
+      `insert into admin_audit_log
+         (id, actor, action, target_type, target_id, method, path,
+          status_code, details, ip, user_agent)
+       values ($1, $2, $3, $4, $5, $6, $7, $8::int, $9::jsonb, $10, $11)
+       returning created_at`,
+      [
+        id,
+        String(actor ?? 'admin').trim().slice(0, 80) || 'admin',
+        String(action ?? '').trim().slice(0, 80),
+        targetType ? String(targetType).slice(0, 40) : null,
+        targetId ? String(targetId).slice(0, 120) : null,
+        String(method ?? 'GET').toUpperCase().slice(0, 10),
+        String(path ?? '').slice(0, 300),
+        Number.isInteger(Number(statusCode)) ? Number(statusCode) : 0,
+        details == null ? null : JSON.stringify(details),
+        ip ? String(ip).slice(0, 80) : null,
+        userAgent ? String(userAgent).slice(0, 300) : null,
+      ],
+    );
+    return {
+      id,
+      actor: String(actor ?? 'admin').trim().slice(0, 80) || 'admin',
+      action: String(action ?? '').trim().slice(0, 80),
+      targetType: targetType ? String(targetType).slice(0, 40) : null,
+      targetId: targetId ? String(targetId).slice(0, 120) : null,
+      method: String(method ?? 'GET').toUpperCase().slice(0, 10),
+      path: String(path ?? '').slice(0, 300),
+      statusCode: Number(statusCode) || 0,
+      details: details ?? null,
+      ip: ip ? String(ip).slice(0, 80) : null,
+      userAgent: userAgent ? String(userAgent).slice(0, 300) : null,
+      createdAt: result.rows[0]?.created_at ?? new Date(),
+    };
+  }
+
+  async listAdminAudit({
+    action = null,
+    targetType = null,
+    targetId = null,
+    limit = 100,
+    before = null,
+  } = {}) {
+    const values = [];
+    const conditions = [];
+    if (action) {
+      values.push(action);
+      conditions.push(`action = $${values.length}`);
+    }
+    if (targetType) {
+      values.push(targetType);
+      conditions.push(`target_type = $${values.length}`);
+    }
+    if (targetId) {
+      values.push(targetId);
+      conditions.push(`target_id = $${values.length}`);
+    }
+    const beforeDate = before ? new Date(before) : null;
+    if (beforeDate && !Number.isNaN(beforeDate.getTime())) {
+      values.push(beforeDate.toISOString());
+      conditions.push(`created_at < $${values.length}::timestamptz`);
+    }
+    values.push(clampLimit(limit, 100, ADMIN_AUDIT_MAX_LIMIT));
+    const result = await this.pool.query(
+      `select *
+         from admin_audit_log
+        ${conditions.length ? `where ${conditions.join(' and ')}` : ''}
+        order by created_at desc, id desc
+        limit $${values.length}`,
+      values,
+    );
+    return result.rows.map((row) => this._mapAdminAudit(row));
+  }
+
+  _mapAdminAudit(row) {
+    let details = row.details ?? null;
+    if (typeof details === 'string') {
+      try {
+        details = JSON.parse(details);
+      } catch {
+        details = null;
+      }
+    }
+    return {
+      id: row.id,
+      actor: row.actor,
+      action: row.action,
+      targetType: row.target_type ?? null,
+      targetId: row.target_id ?? null,
+      method: row.method,
+      path: row.path,
+      statusCode: Number(row.status_code),
+      details,
+      ip: row.ip ?? null,
+      userAgent: row.user_agent ?? null,
+      createdAt: row.created_at,
     };
   }
 

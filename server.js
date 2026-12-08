@@ -15,6 +15,7 @@ const { Server } = require('socket.io');
 
 const { createStore } = require('./src/store');
 const { createApi } = require('./src/api');
+const { createSmsSenderFromEnv } = require('./src/sms');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
@@ -26,17 +27,26 @@ const DISCONNECT_GRACE_MS = Number(process.env.DISCONNECT_GRACE_MS || 30_000);
 /**
  * Construit l'application sans l'écouter (utilisable dans les tests).
  */
-async function buildServer({
-  databaseUrl = process.env.DATABASE_URL ?? null,
-  pool = null,
-  seed = true,
-  exposeCodes = process.env.SMS_DEV_MODE === '1' || !process.env.SMS_PROVIDER,
-  adminToken = process.env.ADMIN_TOKEN ?? null,
-  migrateSchema = true,
-  requireKyc =
-    process.env.KYC_REQUIRED === '1' ||
-    (process.env.KYC_REQUIRED !== '0' && process.env.NODE_ENV === 'production'),
-} = {}) {
+async function buildServer(options = {}) {
+  const {
+    databaseUrl = process.env.DATABASE_URL ?? null,
+    pool = null,
+    seed = true,
+    sms = undefined,
+    exposeCodes = false,
+    adminToken = process.env.ADMIN_TOKEN ?? null,
+    migrateSchema = true,
+    requireKyc =
+      process.env.KYC_REQUIRED === '1' ||
+      (process.env.KYC_REQUIRED !== '0' && process.env.NODE_ENV === 'production'),
+  } = options;
+
+  // Le code ne revient jamais à l'application joueur.
+  const smsSender = sms === undefined ? createSmsSenderFromEnv() : sms;
+  // Réservé aux tests du backend ; le serveur lancé normalement ne l'active pas.
+  const testCodeExposure =
+    process.env.NODE_ENV !== 'production' && exposeCodes === true;
+
   const { store, kind } = await createStore({
     databaseUrl,
     pool,
@@ -51,9 +61,19 @@ async function buildServer({
   app.use(['/api/kyc', '/kyc'], express.json({ limit: '6mb' }));
   app.use(express.json({ limit: '32kb' }));
 
-  const api = createApi({ store, adminToken, exposeCodes });
+  const api = createApi({
+    store,
+    adminToken,
+    sms: smsSender,
+    exposeCodes: testCodeExposure,
+    devCodes: testCodeExposure,
+  });
   app.use('/api', api);
   app.use('/', api);
+
+  // Derrière Render, Caddy ou un autre proxy de confiance, req.ip doit être
+  // l'adresse réelle du client pour le journal d'audit.
+  if (process.env.TRUST_PROXY === '1') app.set('trust proxy', 1);
 
   // Les parties sont arbitrées par le serveur : le client propose un chemin
   // de coup, le serveur décide s'il est légal et qui a gagné.
@@ -109,10 +129,12 @@ async function buildServer({
     games.dispose();
   });
 
-  return { app, server, io, store, games, kind };
+  return { app, server, io, store, games, kind, sms: smsSender };
 }
 
 async function start() {
+  // Le serveur lancé normalement n'expose jamais un code OTP au client.
+  // L'option exposeCodes reste disponible uniquement pour les tests isolés.
   const built = await buildServer();
   const port = Number(process.env.PORT || 3000);
 
@@ -123,6 +145,15 @@ async function start() {
     );
   } else {
     console.log('[DB] PostgreSQL connecté, schéma appliqué.');
+  }
+
+  if (built.sms) {
+    console.log(`[SMS] fournisseur configuré : ${built.sms.name}`);
+  } else {
+    console.warn(
+      '[SMS] aucun fournisseur configuré : /api/auth/request-code répondra ' +
+        '503 en production (aucun code ne sera exposé).',
+    );
   }
 
   await new Promise((resolve) => built.server.listen(port, resolve));
