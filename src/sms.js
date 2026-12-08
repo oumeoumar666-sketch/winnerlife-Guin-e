@@ -301,8 +301,8 @@ function createSmsSenderFromEnv(env = process.env) {
   const production = env.NODE_ENV === 'production';
 
   if (!provider) {
-    // Ce faux fournisseur reste utile aux tests isolés, mais ne livre aucun code.
-    if (env.SMS_DEV_MODE === '1' && !production) return createDevSender();
+    // Ce faux fournisseur reste utile aux tests, mais ne livre aucun code.
+    if (env.SMS_DEV_MODE === '1') return createDevSender();
     return null;
   }
 
