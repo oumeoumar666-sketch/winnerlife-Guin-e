@@ -306,7 +306,8 @@ function createApi({
   router.post('/auth/request-code', async (req, res, next) => {
     try {
       const realSender = sms && sms.name !== 'dev' ? sms : null;
-      if (!realSender && !exposeCodes) {
+      const allowDev = process.env.SMS_DEV_MODE === '1';
+      if (!realSender && !exposeCodes && !allowDev) {
         // Échec fermé : sans fournisseur réel, on n'invente pas un code que le
         // joueur ne pourrait jamais recevoir.
         return res.status(503).json({
@@ -357,7 +358,7 @@ function createApi({
           ? 'Code envoyé par SMS'
           : 'Mode test backend',
       };
-      if (exposeCodes && !realSender) response.devCode = code;
+      if ((exposeCodes || allowDev) && !realSender) response.devCode = code;
       res.json(response);
     } catch (error) {
       next(error);
