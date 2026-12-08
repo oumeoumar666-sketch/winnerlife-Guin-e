@@ -143,6 +143,7 @@ describe('fournisseur Orange', () => {
         clientId: 'client',
         clientSecret: 'secret',
         sender: '+224600000000',
+        senderName: 'WINNERLIFE',
       },
       fetchImpl,
     });
@@ -170,6 +171,7 @@ describe('fournisseur Orange', () => {
       payload.outboundSMSMessageRequest.senderAddress,
       'tel:+224600000000',
     );
+    assert.equal(payload.outboundSMSMessageRequest.senderName, 'WINNERLIFE');
     assert.match(
       payload.outboundSMSMessageRequest.outboundSMSTextMessage.message,
       /654321/,
@@ -199,6 +201,7 @@ describe('fournisseur Orange', () => {
         clientId: 'client',
         clientSecret: 'secret',
         sender: '+2240000',
+        senderName: 'WINNERLIFE',
       },
       fetchImpl,
     });
@@ -217,7 +220,12 @@ describe('fournisseur Orange', () => {
     );
     const sender = createSmsSender({
       provider: 'orange',
-      orange: { clientId: 'c', clientSecret: 's', sender: '+224600000000' },
+      orange: {
+        clientId: 'c',
+        clientSecret: 's',
+        sender: '+224600000000',
+        senderName: 'WINNERLIFE',
+      },
       fetchImpl,
     });
 
