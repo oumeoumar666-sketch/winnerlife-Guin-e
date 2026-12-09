@@ -69,7 +69,7 @@ function hashCode(phone, code) {
   return crypto.createHash('sha256').update(`${phone}:${code}`).digest('hex');
 }
 
-const CODE_TTL_MS = 5 * 60 * 1000;
+const CODE_TTL_MS = 10 * 60 * 1000;
 const CODE_COOLDOWN_MS = 60 * 1000;
 
 // Le journal d'audit en mémoire est borné : en production, PostgreSQL conserve

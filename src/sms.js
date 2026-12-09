@@ -340,7 +340,7 @@ function createSmsSenderFromEnv(env = process.env) {
 }
 
 function loginSmsMessage(code) {
-  return `WinnerLife : votre code de connexion est ${code}. Valable 5 minutes. Ne le partagez jamais.`;
+  return `WinnerLife : votre code de connexion est ${code}. Valable 10 minutes. Ne le partagez jamais.`;
 }
 
 module.exports = {
