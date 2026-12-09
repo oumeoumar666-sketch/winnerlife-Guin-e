@@ -306,7 +306,11 @@ function createApi({
   router.post('/auth/request-code', async (req, res, next) => {
     try {
       const realSender = sms && sms.name !== 'dev' ? sms : null;
-      const allowDev = process.env.SMS_DEV_MODE === '1';
+      // Même si SMS_DEV_MODE traîne dans l'environnement, la production ne
+      // doit jamais renvoyer un code OTP au client.
+      const allowDev =
+        process.env.NODE_ENV !== 'production' &&
+        process.env.SMS_DEV_MODE === '1';
       if (!realSender && !exposeCodes && !allowDev) {
         // Échec fermé : sans fournisseur réel, on n'invente pas un code que le
         // joueur ne pourrait jamais recevoir.

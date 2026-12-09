@@ -122,10 +122,7 @@ function createOrangeSender(config, { fetchImpl, timeoutMs }) {
     'ORANGE_SMS_CLIENT_SECRET',
   );
   const sender = requireConfig(config.sender, 'ORANGE_SMS_SENDER');
-  const senderName = requireConfig(
-    config.senderName,
-    'ORANGE_SMS_SENDER_NAME',
-  );
+  const senderName = String(config.senderName ?? '').trim();
   const tokenUrl = config.tokenUrl || 'https://api.orange.com/oauth/v3/token';
   const apiUrl =
     config.apiUrl || 'https://api.orange.com/smsmessaging/v1/outbound';
@@ -171,6 +168,14 @@ function createOrangeSender(config, { fetchImpl, timeoutMs }) {
     async send({ to, message }) {
       const senderAddress = `tel:${sender}`;
       const url = `${apiUrl}/${encodeURIComponent(senderAddress)}/requests`;
+      const outbound = {
+        address: `tel:${to}`,
+        senderAddress,
+        outboundSMSTextMessage: { message },
+      };
+      // Le nom expéditeur doit être validé par Orange avant usage (5 jours
+      // ouvrés). Tant qu'il est vide, on n'envoie que le numéro.
+      if (senderName) outbound.senderName = senderName;
       const sendWithToken = (token) =>
         fetchJson(
           fetchImpl,
@@ -182,14 +187,7 @@ function createOrangeSender(config, { fetchImpl, timeoutMs }) {
               'content-type': 'application/json',
               accept: 'application/json',
             },
-            body: JSON.stringify({
-              outboundSMSMessageRequest: {
-                address: `tel:${to}`,
-                senderAddress,
-                senderName,
-                outboundSMSTextMessage: { message },
-              },
-            }),
+            body: JSON.stringify({ outboundSMSMessageRequest: outbound }),
           },
           'orange',
           timeoutMs,
@@ -302,7 +300,9 @@ function createSmsSenderFromEnv(env = process.env) {
 
   if (!provider) {
     // Ce faux fournisseur reste utile aux tests, mais ne livre aucun code.
-    if (env.SMS_DEV_MODE === '1') return createDevSender();
+    // En production, il est totalement ignoré : sans fournisseur réel, l'API
+    // répond 503 au lieu d'inventer un code.
+    if (env.SMS_DEV_MODE === '1' && !production) return createDevSender();
     return null;
   }
 
