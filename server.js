@@ -10,6 +10,7 @@
 // /wallet/... continuent de recevoir une vraie réponse au lieu d'un 404.
 
 const http = require('node:http');
+const path = require('node:path');
 const express = require('express');
 const { Server } = require('socket.io');
 
@@ -19,6 +20,12 @@ const { createSmsSenderFromEnv } = require('./src/sms');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
+const {
+  createRacingManager,
+  racingRoom,
+} = require('./src/racing');
+const { createRacingApi } = require('./src/racing_api');
+const { attachRacingRealtime } = require('./src/racing_realtime');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
@@ -103,6 +110,40 @@ async function buildServer(options = {}) {
   app.use('/api', gamesApi);
   app.use('/', gamesApi);
 
+  // Compétitions de course 3D (F1 / MotoGP). Le gestionnaire diffuse ses
+  // instantanés vers la salle Socket.IO de la compétition.
+  let ioRef = null;
+  const racing = createRacingManager({
+    store,
+    broadcast: (tournamentId, event, payload) => {
+      if (ioRef) ioRef.to(racingRoom(tournamentId)).emit(event, payload);
+    },
+  });
+  await racing.init();
+
+  const racingApi = createRacingApi({
+    racing,
+    store,
+    adminToken,
+  });
+  app.use('/api', racingApi);
+  app.use('/', racingApi);
+
+  // Client 3D WebGL servi par le backend : il peut être mis à jour sans
+  // reconstruire l'APK, et il se connecte au même hôte que l'API.
+  app.use(
+    '/game',
+    express.static(path.join(__dirname, 'game'), {
+      etag: true,
+      maxAge: '5m',
+      setHeaders: (res, filePath) => {
+        if (filePath.endsWith('index.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }),
+  );
+
   app.use((req, res) => {
     res.status(404).json({ success: false, error: 'Route inconnue', code: 'not_found' });
   });
@@ -114,6 +155,7 @@ async function buildServer(options = {}) {
       methods: ['GET', 'POST'],
     },
   });
+  ioRef = io;
 
   // Chaque action de jeu exige un joueur authentifié. Le jeton est vérifié à
   // la connexion ; l'identifiant envoyé par le client n'est jamais cru.
@@ -124,12 +166,16 @@ async function buildServer(options = {}) {
     disconnectGraceMs: DISCONNECT_GRACE_MS,
   });
 
+  const racingRealtime = attachRacingRealtime({ io, racing });
+
   server.on('close', () => {
     realtime.dispose();
+    racingRealtime.dispose();
+    racing.dispose();
     games.dispose();
   });
 
-  return { app, server, io, store, games, kind, sms: smsSender };
+  return { app, server, io, store, games, racing, kind, sms: smsSender };
 }
 
 async function start() {

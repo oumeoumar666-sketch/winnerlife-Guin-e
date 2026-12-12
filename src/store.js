@@ -111,6 +111,8 @@ const TOURNAMENT_GAMES = new Set([
   'roulette',
   'slots',
   'racing',
+  'racing_f1',
+  'racing_moto',
 ]);
 const TOURNAMENT_FORMATS = new Set(['swiss', 'knockout', 'round_robin']);
 const TOURNAMENT_EDITABLE_STATUSES = new Set(['open', 'running']);
@@ -1423,6 +1425,59 @@ class MemoryStore {
       refunds,
       refundedGNF,
     };
+  }
+
+  /**
+   * Rembourse un inscrit non retenu sur la grille de départ d'une course.
+   * Utilisé par la compétition 3D avant le lancement de la première manche.
+   */
+  async refundTournamentEntry(tournamentId, userId) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    if (tournament.status !== 'open') {
+      throw new ApiError('tournament_started', 'Les inscriptions sont closes', 409);
+    }
+    const key = `${tournamentId}|${userId}`;
+    const entry = this.entries.get(key);
+    if (!entry) {
+      throw new ApiError('player_not_registered', 'Ce joueur n’est pas inscrit', 404);
+    }
+    const paid = this.transactions.get(entry.paidTransactionId);
+    const amountGNF = paid ? Math.abs(paid.amountGNF) : 0;
+    let transactionId = null;
+    if (amountGNF > 0) {
+      const now = new Date(this.clock());
+      const transaction = {
+        id: newId('tx'),
+        userId,
+        kind: 'entry_refund',
+        amountGNF,
+        status: 'completed',
+        operator: null,
+        phoneNumber: null,
+        reference: tournamentId,
+        idempotencyKey: null,
+        createdAt: now,
+        settledAt: now,
+      };
+      this.transactions.set(transaction.id, transaction);
+      this.wallets.set(userId, (this.wallets.get(userId) ?? 0) + amountGNF);
+      tournament.prizePoolGnf = Math.max(0, tournament.prizePoolGnf - amountGNF);
+      transactionId = transaction.id;
+    }
+    this.entries.delete(key);
+    return { userId, amountGNF, transactionId };
+  }
+
+  /** Clôture sans versement (tournoi gratuit sans cagnotte). */
+  async closeTournament(tournamentId) {
+    const tournament = this.tournaments.get(tournamentId);
+    if (!tournament) throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+    if (tournament.status === 'cancelled') {
+      throw new ApiError('tournament_cancelled', 'Tournoi annulé', 409);
+    }
+    tournament.status = 'finished';
+    return this.getTournament(tournamentId);
   }
 }
 
@@ -2967,6 +3022,86 @@ class PostgresStore {
         refunds,
         refundedGNF,
       };
+    });
+  }
+
+  /** Rembourse un inscrit non retenu sur la grille de départ. */
+  async refundTournamentEntry(tournamentId, userId) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from tournaments where id = $1 for update',
+        [tournamentId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      }
+      if (found.rows[0].status !== 'open') {
+        throw new ApiError('tournament_started', 'Les inscriptions sont closes', 409);
+      }
+      const entry = await client.query(
+        `select te.paid_transaction_id, t.amount_gnf
+           from tournament_entries te
+           left join transactions t on t.id = te.paid_transaction_id
+          where te.tournament_id = $1 and te.user_id = $2`,
+        [tournamentId, userId],
+      );
+      if (!entry.rowCount) {
+        throw new ApiError('player_not_registered', 'Ce joueur n’est pas inscrit', 404);
+      }
+      const amountGNF = Math.abs(Number(entry.rows[0].amount_gnf ?? 0));
+      let transactionId = null;
+      if (amountGNF > 0) {
+        transactionId = newId('tx');
+        await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference, settled_at)
+           values ($1, $2, 'entry_refund', $3::bigint, 'completed', $4, now())`,
+          [transactionId, userId, amountGNF, tournamentId],
+        );
+        await client.query(
+          'update wallets set balance_gnf = balance_gnf + $1::bigint, updated_at = now() where user_id = $2',
+          [amountGNF, userId],
+        );
+        await client.query(
+          `update tournaments
+              set prize_pool_gnf = greatest(0, prize_pool_gnf - $1::bigint)
+            where id = $2`,
+          [amountGNF, tournamentId],
+        );
+      }
+      await client.query(
+        'delete from tournament_entries where tournament_id = $1 and user_id = $2',
+        [tournamentId, userId],
+      );
+      return { userId, amountGNF, transactionId };
+    });
+  }
+
+  /** Clôture sans versement (tournoi gratuit sans cagnotte). */
+  async closeTournament(tournamentId) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from tournaments where id = $1 for update',
+        [tournamentId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('tournament_not_found', 'Tournoi inconnu', 404);
+      }
+      if (found.rows[0].status === 'cancelled') {
+        throw new ApiError('tournament_cancelled', 'Tournoi annulé', 409);
+      }
+      await client.query(
+        `update tournaments set status = 'finished' where id = $1`,
+        [tournamentId],
+      );
+      const count = await client.query(
+        'select count(*) as total from tournament_entries where tournament_id = $1',
+        [tournamentId],
+      );
+      return this._mapTournament(
+        { ...found.rows[0], status: 'finished' },
+        Number(count.rows[0].total),
+      );
     });
   }
 }

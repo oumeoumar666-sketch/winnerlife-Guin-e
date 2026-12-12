@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="theme-color" content="#0a0711" />
+  <title>WinnerLife Racing</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div id="hud" class="hidden">
+    <div class="hud-top">
+      <div class="hud-pill position">
+        <span id="hudPosition">--</span>
+        <small>POSITION</small>
+      </div>
+      <div class="hud-pill lap">
+        <span id="hudLap">1</span>
+        <small>/ <span id="hudLaps">5</span> TOURS</small>
+      </div>
+      <div class="hud-pill speed">
+        <span id="hudSpeed">0</span>
+        <small>KM/H</small>
+      </div>
+    </div>
+
+    <div id="modeBadge" class="mode-badge hidden">SPECTATEUR</div>
+    <div id="message" class="message hidden"></div>
+
+    <div class="right-stack">
+      <div id="minimapWrap" class="minimap-wrap">
+        <canvas id="minimap" width="200" height="200"></canvas>
+      </div>
+      <div id="standings" class="standings"></div>
+    </div>
+
+    <div class="controls" id="controls">
+      <div class="control-cluster left">
+        <button id="btnLeft" class="pad steer" aria-label="Tourner à gauche">
+          <span>◀</span>
+        </button>
+        <button id="btnRight" class="pad steer" aria-label="Tourner à droite">
+          <span>▶</span>
+        </button>
+      </div>
+      <div class="control-cluster right">
+        <button id="btnBrake" class="pad brake" aria-label="Freiner">
+          <span>FREIN</span>
+        </button>
+        <button id="btnGas" class="pad gas" aria-label="Accélérer">
+          <span>GAZ</span>
+        </button>
+      </div>
+    </div>
+
+    <button id="btnHudExit" class="hud-exit" aria-label="Quitter la course">✕</button>
+  </div>
+
+  <div id="countdown" class="countdown hidden"></div>
+  <div id="flash" class="flash"></div>
+
+  <div id="overlay" class="overlay">
+    <div class="panel">
+      <div class="brand">WINNERLIFE <span>RACING</span></div>
+      <div id="overlayTitle" class="overlay-title">Connexion au circuit…</div>
+      <div id="overlayText" class="overlay-text">Préparation de la course.</div>
+      <div id="overlaySpinner" class="spinner"></div>
+      <button id="btnExit" class="btn ghost hidden">Quitter</button>
+    </div>
+  </div>
+
+  <div id="result" class="overlay hidden">
+    <div class="panel result-panel">
+      <div class="brand gold" id="resultBrand">RÉSULTAT DE LA MANCHE</div>
+      <h1 id="resultTitle">Classement</h1>
+      <div id="resultList" class="result-list"></div>
+      <div id="resultHint" class="result-hint">En attente de la manche suivante…</div>
+      <div class="result-actions">
+        <button id="btnWatch" class="btn ghost">Voir la piste</button>
+        <button id="btnResultExit" class="btn ghost hidden">Quitter</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="./vendor/three.min.js"></script>
+  <script src="./game.js"></script>
+</body>
+</html>

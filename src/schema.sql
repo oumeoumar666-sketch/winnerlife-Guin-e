@@ -123,6 +123,16 @@ create table if not exists games (
 create index if not exists games_white_idx on games (white_user_id, finished_at desc);
 create index if not exists games_black_idx on games (black_user_id, finished_at desc);
 
+-- Compétitions de course 3D (F1 / MotoGP). L'état complet de la compétition
+-- (manches, grille, résultats, champion) est conservé en JSONB : le serveur
+-- reste l'autorité et peut reprendre après un redémarrage. Les soldes et les
+-- prix restent dans les tables tournaments / transactions.
+create table if not exists racing_tournaments (
+  id          text primary key,
+  data        jsonb not null,
+  updated_at  timestamptz not null default now()
+);
+
 -- Dossiers de vérification d'identité (KYC). Un utilisateur peut soumettre un
 -- nouveau dossier après un refus ; l'historique complet est conservé.
 -- La pièce justificative est stockée en base64 (photo ou PDF, 4 Mo maximum)

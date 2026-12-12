@@ -77,6 +77,26 @@ describe('configuration des fournisseurs SMS', () => {
       /TWILIO_AUTH_TOKEN/,
     );
   });
+
+  test('la configuration Orange exige le numéro expéditeur, le nom reste optionnel', () => {
+    const base = {
+      SMS_PROVIDER: 'orange',
+      ORANGE_SMS_CLIENT_ID: 'client',
+      ORANGE_SMS_CLIENT_SECRET: 'secret',
+    };
+
+    assert.throws(
+      () => createSmsSenderFromEnv(base),
+      /ORANGE_SMS_SENDER/,
+    );
+
+    // Tant que le nom n'est pas validé par Orange, il peut rester vide.
+    const sender = createSmsSenderFromEnv({
+      ...base,
+      ORANGE_SMS_SENDER: '+2240000',
+    });
+    assert.equal(sender.name, 'orange');
+  });
 });
 
 describe('fournisseur Twilio', () => {
@@ -175,6 +195,37 @@ describe('fournisseur Orange', () => {
     assert.match(
       payload.outboundSMSMessageRequest.outboundSMSTextMessage.message,
       /654321/,
+    );
+  });
+
+  test('sans nom expéditeur validé, seul le numéro est envoyé', async () => {
+    const { fetchImpl, calls } = mockFetch((url) => {
+      if (url.includes('/oauth/')) {
+        return jsonResponse({ access_token: 'jeton-orange', expires_in: 3600 });
+      }
+      return jsonResponse({ outboundSMSMessageRequest: {} }, 201);
+    });
+    const sender = createSmsSender({
+      provider: 'orange',
+      orange: {
+        clientId: 'client',
+        clientSecret: 'secret',
+        sender: '+2240000',
+      },
+      fetchImpl,
+    });
+
+    await sender.send({ to: '+224623000004', message: 'Code 123456' });
+
+    const smsCall = calls.find((call) => call.url.includes('/smsmessaging/'));
+    const payload = JSON.parse(smsCall.options.body);
+    assert.equal(
+      payload.outboundSMSMessageRequest.senderName,
+      undefined,
+    );
+    assert.equal(
+      payload.outboundSMSMessageRequest.senderAddress,
+      'tel:+2240000',
     );
   });
 
@@ -355,6 +406,48 @@ describe('route /auth/request-code sans fournisseur', () => {
   });
 });
 
+describe('route /auth/request-code en production sans fournisseur', () => {
+  let built;
+  let base;
+  const previous = { NODE_ENV: process.env.NODE_ENV, SMS_DEV_MODE: process.env.SMS_DEV_MODE };
+
+  before(async () => {
+    // Même avec SMS_DEV_MODE=1 resté dans l'environnement, la production ne
+    // doit jamais renvoyer de code OTP au client.
+    process.env.NODE_ENV = 'production';
+    process.env.SMS_DEV_MODE = '1';
+    built = await buildServer({
+      seed: false,
+      exposeCodes: false,
+      adminToken: null,
+      sms: null,
+    });
+    await new Promise((resolve) => built.server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${built.server.address().port}`;
+  });
+
+  after(async () => {
+    built.io.close();
+    await new Promise((resolve) => built.server.close(resolve));
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  test('répond 503 sans devCode malgré SMS_DEV_MODE=1', async () => {
+    const response = await fetch(`${base}/api/auth/request-code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ phone: '623555006' }),
+    });
+    const payload = await response.json();
+    assert.equal(response.status, 503);
+    assert.equal(payload.code, 'sms_unavailable');
+    assert.equal(payload.devCode, undefined);
+  });
+});
+
 describe('route /auth/request-code quand l’opérateur échoue', () => {
   let built;
   let base;
@@ -397,6 +490,6 @@ describe('route /auth/request-code quand l’opérateur échoue', () => {
 test('le message de connexion ne révèle que le code et sa durée', () => {
   const message = loginSmsMessage('123456');
   assert.match(message, /123456/);
-  assert.match(message, /5 minutes/);
+  assert.match(message, /10 minutes/);
   assert.match(message, /Ne le partagez jamais/);
 });

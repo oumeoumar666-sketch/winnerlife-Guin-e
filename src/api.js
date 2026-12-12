@@ -537,7 +537,12 @@ function createApi({
   router.get('/tournaments', async (req, res, next) => {
     try {
       const tournaments = await store.listTournaments();
-      res.json({ success: true, tournaments: tournaments.map(serializeTournament) });
+      // Les compétitions de course 3D ont leur propre arène : elles ne
+      // doivent pas apparaître dans la liste générique des tournois.
+      const visible = tournaments.filter(
+        (tournament) => !String(tournament.game ?? '').startsWith('racing_'),
+      );
+      res.json({ success: true, tournaments: visible.map(serializeTournament) });
     } catch (error) {
       next(error);
     }
