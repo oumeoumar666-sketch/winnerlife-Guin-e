@@ -28,6 +28,7 @@ class ApiError extends Error {
 }
 
 const PHONE_RE = /^\+?[0-9]{6,20}$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 /** Normalise un numéro guinéen (+224 62X XX XX XX → 22462XXXXXX). */
 function normalizePhone(raw) {
@@ -38,6 +39,15 @@ function normalizePhone(raw) {
     throw new ApiError('invalid_phone', 'Numéro de téléphone invalide');
   }
   return `+224${digits}`;
+}
+
+/** Normalise une adresse e-mail utilisée comme identifiant de connexion. */
+function normalizeEmail(raw) {
+  const email = String(raw ?? '').trim().toLowerCase();
+  if (email.length < 5 || email.length > 254 || !EMAIL_RE.test(email)) {
+    throw new ApiError('invalid_email', 'Adresse e-mail invalide');
+  }
+  return email;
 }
 
 /** Valide un montant en GNF (entier strict, jamais de flottant). */
@@ -79,6 +89,11 @@ const ADMIN_AUDIT_MAX_LIMIT = 500;
 
 function displayNameFor(phone) {
   return `Joueur ${phone.slice(-4)}`;
+}
+
+function displayNameForEmail(email) {
+  const local = String(email).split('@')[0].replace(/[^A-Za-z0-9._-]/g, '');
+  return local ? `Joueur ${local.slice(0, 24)}` : 'Joueur WinnerLife';
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +313,10 @@ function validateKycInput(input = {}) {
     throw new ApiError('invalid_full_name', 'Nom et prénom(s) invalides');
   }
 
+  // Numéro Mobile Money utilisé pour les dépôts et les retraits. Il est
+  // saisi au KYC car un compte ouvert par e-mail n'a pas de téléphone.
+  const phone = normalizePhone(input.phone);
+
   const dateOfBirth = validateBirthDate(input.dateOfBirth);
 
   const idType = String(input.idType ?? '').trim();
@@ -345,6 +364,7 @@ function validateKycInput(input = {}) {
   }
 
   return {
+    phone,
     fullName,
     dateOfBirth,
     idType,
@@ -365,6 +385,7 @@ class MemoryStore {
     this.requireKyc = requireKyc;
     this.users = new Map();
     this.usersByPhone = new Map();
+    this.usersByEmail = new Map();
     this.wallets = new Map();
     this.transactions = new Map();
     this.casinoBets = new Map();
@@ -373,6 +394,7 @@ class MemoryStore {
     this.games = new Map();
     this.kycSubmissions = new Map();
     this.loginCodes = new Map();
+    this.emailLoginCodes = new Map();
     this.blockedPlayers = new Map();
     this.adminAudit = [];
     if (seed) this._seedTournament();
@@ -407,12 +429,30 @@ class MemoryStore {
     const user = {
       id: newId('user'),
       phone,
+      email: null,
       displayName: displayNameFor(phone),
       authToken: null,
       createdAt: new Date(this.clock()),
     };
     this.users.set(user.id, user);
     this.usersByPhone.set(phone, user.id);
+    this.wallets.set(user.id, 0);
+    return user;
+  }
+
+  _getOrCreateUserByEmail(email) {
+    const existingId = this.usersByEmail.get(email);
+    if (existingId) return this.users.get(existingId);
+    const user = {
+      id: newId('user'),
+      phone: null,
+      email,
+      displayName: displayNameForEmail(email),
+      authToken: null,
+      createdAt: new Date(this.clock()),
+    };
+    this.users.set(user.id, user);
+    this.usersByEmail.set(email, user.id);
     this.wallets.set(user.id, 0);
     return user;
   }
@@ -471,6 +511,60 @@ class MemoryStore {
       userId: user.id,
       token: user.authToken,
       displayName: user.displayName,
+      phone: user.phone,
+      email: user.email ?? null,
+      balanceGNF: this.wallets.get(user.id),
+    };
+  }
+
+  async requestEmailLoginCode(emailRaw) {
+    const email = normalizeEmail(emailRaw);
+    const existingId = this.usersByEmail.get(email);
+    if (existingId && this.blockedPlayers.has(existingId)) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
+    const last = this.emailLoginCodes.get(email);
+    if (last && this.clock() - last.createdAt.getTime() < CODE_COOLDOWN_MS) {
+      throw new ApiError(
+        'too_many_requests',
+        'Un code a déjà été envoyé, patientez une minute',
+        429,
+      );
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    this.emailLoginCodes.set(email, {
+      codeHash: hashCode(email, code),
+      expiresAt: new Date(this.clock() + CODE_TTL_MS),
+      createdAt: new Date(this.clock()),
+      consumed: false,
+    });
+    return { email, code };
+  }
+
+  async verifyEmailLoginCode(emailRaw, code) {
+    const email = normalizeEmail(emailRaw);
+    const record = this.emailLoginCodes.get(email);
+    const now = this.clock();
+    if (
+      !record ||
+      record.consumed ||
+      record.expiresAt.getTime() <= now ||
+      record.codeHash !== hashCode(email, String(code ?? '').trim())
+    ) {
+      throw new ApiError('invalid_code', 'Code incorrect ou expiré', 401);
+    }
+    record.consumed = true;
+    const user = this._getOrCreateUserByEmail(email);
+    if (this.blockedPlayers.has(user.id)) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
+    user.authToken = crypto.randomBytes(32).toString('hex');
+    return {
+      userId: user.id,
+      token: user.authToken,
+      displayName: user.displayName,
+      email,
+      phone: user.phone ?? null,
       balanceGNF: this.wallets.get(user.id),
     };
   }
@@ -479,12 +573,14 @@ class MemoryStore {
     if (!token) return null;
     for (const user of this.users.values()) {
       if (user.authToken === token) {
+        const latestKyc = this._latestKyc(user.id);
         return {
           id: user.id,
-          phone: user.phone,
+          phone: user.phone ?? latestKyc?.phone ?? null,
+          email: user.email ?? null,
           displayName: user.displayName,
           balanceGNF: this.wallets.get(user.id) ?? 0,
-          kycStatus: this._latestKyc(user.id)?.status ?? 'not_submitted',
+          kycStatus: latestKyc?.status ?? 'not_submitted',
           blocked: this.blockedPlayers.has(user.id),
         };
       }
@@ -509,12 +605,14 @@ class MemoryStore {
 
   _playerView(user) {
     const block = this.blockedPlayers.get(user.id);
+    const kyc = this._latestKyc(user.id);
     return {
       id: user.id,
-      phone: user.phone,
+      phone: user.phone ?? kyc?.phone ?? null,
+      email: user.email ?? null,
       displayName: user.displayName,
       balanceGNF: this.wallets.get(user.id) ?? 0,
-      kycStatus: this._latestKyc(user.id)?.status ?? 'not_submitted',
+      kycStatus: kyc?.status ?? 'not_submitted',
       blocked: Boolean(block),
       blockedReason: block?.reason ?? null,
       blockedAt: block?.blockedAt ?? null,
@@ -528,7 +626,8 @@ class MemoryStore {
       .filter((user) => {
         if (!needle) return true;
         return (
-          user.phone.toLowerCase().includes(needle) ||
+          (user.phone ?? '').toLowerCase().includes(needle) ||
+          (user.email ?? '').toLowerCase().includes(needle) ||
           user.displayName.toLowerCase().includes(needle) ||
           user.id.toLowerCase().includes(needle)
         );
@@ -992,7 +1091,8 @@ class MemoryStore {
         const user = this.users.get(submission.userId);
         return {
           ...submission,
-          phone: user?.phone ?? null,
+          phone: submission.phone ?? user?.phone ?? null,
+          email: user?.email ?? null,
           displayName: user?.displayName ?? null,
         };
       });
@@ -1606,6 +1706,92 @@ class PostgresStore {
         userId: user.id,
         token,
         displayName: user.display_name,
+        phone: user.phone ?? null,
+        email: user.email ?? null,
+        balanceGNF: Number(wallet.rows[0]?.balance_gnf ?? 0),
+      };
+    });
+  }
+
+  async requestEmailLoginCode(emailRaw) {
+    const email = normalizeEmail(emailRaw);
+    const blocked = await this.pool.query(
+      `select 1 from users u
+         join player_blocks b on b.user_id = u.id
+        where u.email = $1`,
+      [email],
+    );
+    if (blocked.rowCount) {
+      throw new ApiError('account_blocked', 'Ce compte est bloqué. Contactez le support.', 403);
+    }
+    const last = await this.pool.query(
+      'select created_at from login_codes where email = $1 order by created_at desc limit 1',
+      [email],
+    );
+    if (last.rowCount && Date.now() - new Date(last.rows[0].created_at).getTime() < CODE_COOLDOWN_MS) {
+      throw new ApiError('too_many_requests', 'Un code a déjà été envoyé, patientez une minute', 429);
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await this.pool.query(
+      'insert into login_codes (id, email, code_hash, expires_at) values ($1, $2, $3, $4)',
+      [newId('code'), email, hashCode(email, code), new Date(Date.now() + CODE_TTL_MS)],
+    );
+    return { email, code };
+  }
+
+  async verifyEmailLoginCode(emailRaw, code) {
+    const email = normalizeEmail(emailRaw);
+    const match = await this.pool.query(
+      `select id from login_codes
+        where email = $1 and code_hash = $2
+          and consumed_at is null and expires_at > now()
+        order by created_at desc limit 1`,
+      [email, hashCode(email, String(code ?? '').trim())],
+    );
+    if (!match.rowCount) {
+      throw new ApiError('invalid_code', 'Code incorrect ou expiré', 401);
+    }
+    await this.pool.query('update login_codes set consumed_at = now() where id = $1', [
+      match.rows[0].id,
+    ]);
+
+    return withTransaction(this.pool, async (client) => {
+      const existing = await client.query('select * from users where email = $1', [email]);
+      let user = existing.rows[0];
+      if (user) {
+        const blocked = await client.query(
+          'select 1 from player_blocks where user_id = $1',
+          [user.id],
+        );
+        if (blocked.rowCount) {
+          throw new ApiError(
+            'account_blocked',
+            'Ce compte est bloqué. Contactez le support.',
+            403,
+          );
+        }
+      }
+      if (!user) {
+        const id = newId('user');
+        await client.query(
+          'insert into users (id, email, display_name) values ($1, $2, $3)',
+          [id, email, displayNameForEmail(email)],
+        );
+        await client.query('insert into wallets (user_id, balance_gnf) values ($1, 0)', [id]);
+        const created = await client.query('select * from users where id = $1', [id]);
+        user = created.rows[0];
+      }
+      const token = crypto.randomBytes(32).toString('hex');
+      await client.query('update users set auth_token = $1 where id = $2', [token, user.id]);
+      const wallet = await client.query('select balance_gnf from wallets where user_id = $1', [
+        user.id,
+      ]);
+      return {
+        userId: user.id,
+        token,
+        displayName: user.display_name,
+        email,
+        phone: user.phone ?? null,
         balanceGNF: Number(wallet.rows[0]?.balance_gnf ?? 0),
       };
     });
@@ -1614,7 +1800,7 @@ class PostgresStore {
   async findUserByToken(token) {
     if (!token) return null;
     const result = await this.pool.query(
-      `select u.id, u.phone, u.display_name, w.balance_gnf, b.user_id as blocked_user_id
+      `select u.id, u.phone, u.email, u.display_name, w.balance_gnf, b.user_id as blocked_user_id
          from users u
          join wallets w on w.user_id = u.id
          left join player_blocks b on b.user_id = u.id
@@ -1626,7 +1812,7 @@ class PostgresStore {
     // Requête séparée plutôt qu'une sous-requête corrélée : compatible avec
     // PostgreSQL comme avec pg-mem, et l'index (user_id, submitted_at) suffit.
     const kyc = await this.pool.query(
-      `select status from kyc_submissions
+      `select status, phone from kyc_submissions
         where user_id = $1
         order by submitted_at desc
         limit 1`,
@@ -1634,7 +1820,8 @@ class PostgresStore {
     );
     return {
       id: row.id,
-      phone: row.phone,
+      phone: row.phone ?? kyc.rows[0]?.phone ?? null,
+      email: row.email ?? null,
       displayName: row.display_name,
       balanceGNF: Number(row.balance_gnf),
       kycStatus: kyc.rows[0]?.status ?? 'not_submitted',
@@ -1679,11 +1866,11 @@ class PostgresStore {
     if (needle) {
       values.push(`%${needle}%`);
       where =
-        'where (lower(u.phone) like $1 or lower(u.display_name) like $1 or lower(u.id) like $1)';
+        'where (lower(u.phone) like $1 or lower(u.email) like $1 or lower(u.display_name) like $1 or lower(u.id) like $1)';
     }
     values.push(clampLimit(limit));
     const result = await this.pool.query(
-      `select u.id, u.phone, u.display_name, u.created_at,
+      `select u.id, u.phone, u.email, u.display_name, u.created_at,
               coalesce(w.balance_gnf, 0) as balance_gnf,
               b.reason as blocked_reason, b.blocked_at
          from users u
@@ -1698,22 +1885,28 @@ class PostgresStore {
     // Dernier dossier KYC par joueur, calculé en JavaScript pour rester
     // compatible avec pg-mem (pas de jointure latérale).
     const kyc = await this.pool.query(
-      'select user_id, status, submitted_at from kyc_submissions order by submitted_at asc',
+      'select user_id, status, phone, submitted_at from kyc_submissions order by submitted_at asc',
     );
     const latestKyc = new Map();
-    for (const row of kyc.rows) latestKyc.set(row.user_id, row.status);
+    for (const row of kyc.rows) {
+      latestKyc.set(row.user_id, { status: row.status, phone: row.phone });
+    }
 
-    return result.rows.map((row) => ({
-      id: row.id,
-      phone: row.phone,
-      displayName: row.display_name,
-      balanceGNF: Number(row.balance_gnf),
-      kycStatus: latestKyc.get(row.id) ?? 'not_submitted',
-      blocked: row.blocked_at != null,
-      blockedReason: row.blocked_reason ?? null,
-      blockedAt: row.blocked_at ?? null,
-      createdAt: row.created_at,
-    }));
+    return result.rows.map((row) => {
+      const latest = latestKyc.get(row.id);
+      return {
+        id: row.id,
+        phone: row.phone ?? latest?.phone ?? null,
+        email: row.email ?? null,
+        displayName: row.display_name,
+        balanceGNF: Number(row.balance_gnf),
+        kycStatus: latest?.status ?? 'not_submitted',
+        blocked: row.blocked_at != null,
+        blockedReason: row.blocked_reason ?? null,
+        blockedAt: row.blocked_at ?? null,
+        createdAt: row.created_at,
+      };
+    });
   }
 
   async setPlayerBlocked(userId, { blocked, reason = null } = {}) {
@@ -2387,7 +2580,8 @@ class PostgresStore {
       rejectionReason: row.rejection_reason,
       submittedAt: row.submitted_at,
       reviewedAt: row.reviewed_at,
-      phone: row.phone ?? null,
+      phone: row.phone ?? row.account_phone ?? null,
+      email: row.email ?? null,
       displayName: row.display_name ?? null,
     };
   }
@@ -2448,13 +2642,14 @@ class PostgresStore {
       }
       const inserted = await client.query(
         `insert into kyc_submissions
-           (id, user_id, full_name, date_of_birth, id_type, id_number_hash,
+           (id, user_id, phone, full_name, date_of_birth, id_type, id_number_hash,
             id_number_last4, document_mime, document_data)
-         values ($1, $2, $3, $4::date, $5, $6, $7, $8, $9)
+         values ($1, $2, $3, $4, $5::date, $6, $7, $8, $9, $10)
          returning *`,
         [
           newId('kyc'),
           userId,
+          validated.phone,
           validated.fullName,
           validated.dateOfBirth,
           validated.idType,
@@ -2477,7 +2672,7 @@ class PostgresStore {
     }
     values.push(Math.max(1, Math.min(Number(limit) || 100, 200)));
     const result = await this.pool.query(
-      `select k.*, u.phone, u.display_name
+      `select k.*, u.phone as account_phone, u.email, u.display_name
          from kyc_submissions k
          join users u on u.id = k.user_id
          ${where}
@@ -3159,6 +3354,7 @@ module.exports = {
   createStore,
   migrate,
   normalizePhone,
+  normalizeEmail,
   toGnf,
   newId,
 };

@@ -183,6 +183,7 @@ function suite(name, options) {
           dateOfBirth: '1992-02-03',
           idType: 'national_id',
           idNumber: 'CNI-9988776',
+          phone: '624400003',
           documentMimeType: 'image/png',
           documentBase64: document.toString('base64'),
         },

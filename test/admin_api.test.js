@@ -103,6 +103,7 @@ function kycBody(overrides = {}) {
     dateOfBirth: '1995-04-12',
     idType: 'national_id',
     idNumber: 'CNI-4455667',
+    phone: '623300006',
     documentMimeType: 'image/png',
     documentBase64: document.toString('base64'),
     ...overrides,

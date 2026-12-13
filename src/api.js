@@ -9,6 +9,11 @@ const { ApiError } = require('./store');
 const casino = require('./casino');
 const { loginSmsMessage } = require('./sms');
 const {
+  loginEmailSubject,
+  loginEmailText,
+  loginEmailHtml,
+} = require('./email');
+const {
   depositInstructions,
   publicPaymentConfig,
 } = require('./payments');
@@ -16,6 +21,13 @@ const {
 function iso(value) {
   if (!value) return null;
   return value instanceof Date ? value.toISOString() : value;
+}
+
+/** Trace d'audit : jamais l'adresse e-mail complète dans le journal. */
+function maskEmail(email) {
+  const [local, domain] = String(email ?? '').split('@');
+  if (!domain) return '•••';
+  return `${local.slice(0, 1)}•••@${domain}`;
 }
 
 function serializeTransaction(transaction) {
@@ -51,7 +63,8 @@ function serializeAdminTransaction(transaction) {
 function serializePlayer(player) {
   return {
     id: player.id,
-    phone: player.phone,
+    phone: player.phone ?? null,
+    email: player.email ?? null,
     displayName: player.displayName,
     balanceGNF: player.balanceGNF,
     kycStatus: player.kycStatus,
@@ -112,6 +125,7 @@ function serializeKyc(submission) {
     id: submission.id,
     userId: submission.userId,
     phone: submission.phone ?? null,
+    email: submission.email ?? null,
     displayName: submission.displayName ?? null,
     status: submission.status,
     fullName: submission.fullName,
@@ -153,6 +167,8 @@ function serializeAuditEntry(entry) {
  * @param {string|null} options.adminToken jeton des routes d'administration
  * @param {boolean} options.exposeCodes   option réservée aux tests du backend
  * @param {object|null} options.sms       expéditeur SMS (null = non configuré)
+ * @param {object|null} options.email     expéditeur e-mail (null = non configuré)
+ * @param {boolean} options.smsLoginEnabled  connexion par SMS autorisée
  */
 function createApi({
   store,
@@ -160,6 +176,9 @@ function createApi({
   exposeCodes = false,
   devCodes = false,
   sms = null,
+  email = null,
+  smsLoginEnabled = true,
+  smsBlockedMessage = 'Connexion indisponible. Réessayez par e-mail.',
 }) {
   const router = express.Router();
 
@@ -296,12 +315,104 @@ function createApi({
       success: true,
       storage: store.constructor.name,
       sms: sms?.name ?? 'none',
+      email: email?.name ?? 'none',
+      smsLoginEnabled: Boolean(smsLoginEnabled),
       devCodes,
       time: new Date().toISOString(),
     });
   });
 
-  // --- Authentification par SMS -------------------------------------------
+  // --- Configuration publique de la connexion -----------------------------
+
+  router.get('/auth/config', (req, res) => {
+    res.json({
+      success: true,
+      // La connexion par e-mail remplace le SMS, trop coûteux.
+      emailLoginEnabled: true,
+      smsLoginEnabled: Boolean(smsLoginEnabled),
+      smsBlockedMessage,
+      codeLength: 6,
+    });
+  });
+
+  // --- Authentification par e-mail ----------------------------------------
+
+  router.post('/auth/request-email-code', async (req, res, next) => {
+    try {
+      const realSender = email && email.name !== 'dev' ? email : null;
+      const allowDev =
+        process.env.NODE_ENV !== 'production' &&
+        process.env.EMAIL_DEV_MODE === '1';
+      if (!realSender && !exposeCodes && !allowDev) {
+        return res.status(503).json({
+          success: false,
+          error: 'Envoi d’e-mail indisponible. Réessayez plus tard.',
+          code: 'email_unavailable',
+        });
+      }
+
+      const { email: address, code } = await store.requestEmailLoginCode(
+        req.body?.email,
+      );
+
+      if (realSender) {
+        try {
+          await realSender.send({
+            to: address,
+            subject: loginEmailSubject(),
+            text: loginEmailText(code),
+            html: loginEmailHtml(code),
+          });
+        } catch (error) {
+          console.error('[email] envoi impossible :', error.message);
+          return res.status(502).json({
+            success: false,
+            error: 'L’e-mail n’a pas pu être envoyé. Réessayez dans un instant.',
+            code: 'email_send_failed',
+          });
+        }
+      }
+
+      try {
+        await store.recordAdminAudit({
+          actor: 'système',
+          action: 'auth.email_requested',
+          targetType: 'auth',
+          targetId: maskEmail(address),
+          method: 'POST',
+          path: '/auth/request-email-code',
+          statusCode: 200,
+          details: { email: maskEmail(address), channel: 'EMAIL' },
+        });
+      } catch (error) {
+        console.error('[audit] notification e-mail impossible :', error.message);
+      }
+
+      const response = {
+        success: true,
+        email: address,
+        message: realSender ? 'Code envoyé par e-mail' : 'Mode test backend',
+      };
+      if ((exposeCodes || allowDev) && !realSender) response.devCode = code;
+      res.json(response);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/auth/verify-email-code', async (req, res, next) => {
+    try {
+      const result = await store.verifyEmailLoginCode(
+        req.body?.email,
+        req.body?.code,
+      );
+      res.json({ success: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- Authentification par SMS (conservée, désactivable) -----------------
 
   router.post('/auth/request-code', async (req, res, next) => {
     try {
@@ -318,6 +429,14 @@ function createApi({
           success: false,
           error: 'Envoi de SMS indisponible. Réessayez plus tard.',
           code: 'sms_unavailable',
+        });
+      }
+
+      if (!smsLoginEnabled) {
+        return res.status(403).json({
+          success: false,
+          error: smsBlockedMessage,
+          code: 'sms_disabled',
         });
       }
 
@@ -382,7 +501,8 @@ function createApi({
     res.json({
       success: true,
       userId: req.user.id,
-      phone: req.user.phone,
+      phone: req.user.phone ?? null,
+      email: req.user.email ?? null,
       displayName: req.user.displayName,
       balanceGNF: req.user.balanceGNF,
       kycStatus: req.user.kycStatus ?? 'not_submitted',
@@ -408,6 +528,7 @@ function createApi({
     try {
       const submission = await store.submitKyc({
         userId: req.user.id,
+        phone: req.body?.phone,
         fullName: req.body?.fullName,
         dateOfBirth: req.body?.dateOfBirth,
         idType: req.body?.idType,

@@ -17,6 +17,7 @@ const { Server } = require('socket.io');
 const { createStore } = require('./src/store');
 const { createApi } = require('./src/api');
 const { createSmsSenderFromEnv } = require('./src/sms');
+const { createEmailSenderFromEnv } = require('./src/email');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
@@ -40,6 +41,8 @@ async function buildServer(options = {}) {
     pool = null,
     seed = true,
     sms = undefined,
+    email = undefined,
+    smsLoginEnabled = undefined,
     exposeCodes = false,
     adminToken = process.env.ADMIN_TOKEN ?? null,
     migrateSchema = true,
@@ -50,6 +53,17 @@ async function buildServer(options = {}) {
 
   // Le code ne revient jamais à l'application joueur.
   const smsSender = sms === undefined ? createSmsSenderFromEnv() : sms;
+  const emailSender =
+    email === undefined ? createEmailSenderFromEnv() : email;
+  // La connexion SMS est bloquée par défaut en production (coût Orange).
+  // Elle reste activable par SMS_LOGIN_ENABLED=1 pour les tests ou un retour
+  // temporaire. En développement, elle reste disponible sauf SMS_LOGIN_ENABLED=0.
+  const allowSmsLogin =
+    smsLoginEnabled !== undefined
+      ? Boolean(smsLoginEnabled)
+      : process.env.SMS_LOGIN_ENABLED === '1' ||
+        (process.env.NODE_ENV !== 'production' &&
+          process.env.SMS_LOGIN_ENABLED !== '0');
   // Réservé aux tests du backend ; le serveur lancé normalement ne l'active pas.
   const testCodeExposure =
     process.env.NODE_ENV !== 'production' && exposeCodes === true;
@@ -72,6 +86,8 @@ async function buildServer(options = {}) {
     store,
     adminToken,
     sms: smsSender,
+    email: emailSender,
+    smsLoginEnabled: allowSmsLogin,
     exposeCodes: testCodeExposure,
     devCodes: testCodeExposure,
   });
@@ -175,7 +191,18 @@ async function buildServer(options = {}) {
     games.dispose();
   });
 
-  return { app, server, io, store, games, racing, kind, sms: smsSender };
+  return {
+    app,
+    server,
+    io,
+    store,
+    games,
+    racing,
+    kind,
+    sms: smsSender,
+    email: emailSender,
+    smsLoginEnabled: allowSmsLogin,
+  };
 }
 
 async function start() {
@@ -200,6 +227,19 @@ async function start() {
       '[SMS] aucun fournisseur configuré : /api/auth/request-code répondra ' +
         '503 en production (aucun code ne sera exposé).',
     );
+  }
+
+  if (built.email) {
+    console.log(`[EMAIL] fournisseur configuré : ${built.email.name}`);
+  } else {
+    console.warn(
+      '[EMAIL] aucun fournisseur configuré : /api/auth/request-email-code ' +
+        'répondra 503 (configurez EMAIL_PROVIDER, par exemple brevo).',
+    );
+  }
+
+  if (!built.smsLoginEnabled) {
+    console.log('[SMS] connexion par SMS désactivée (connexion par e-mail active).');
   }
 
   await new Promise((resolve) => built.server.listen(port, resolve));

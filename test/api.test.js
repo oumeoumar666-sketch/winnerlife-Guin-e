@@ -23,6 +23,7 @@ function kycBody(overrides = {}) {
     dateOfBirth: '1995-04-12',
     idType: 'national_id',
     idNumber: 'CNI-4455667',
+    phone: '622999001',
     documentMimeType: 'image/png',
     documentBase64: document.toString('base64'),
     ...overrides,
@@ -210,7 +211,7 @@ function suite(name, options) {
       const orange = config.body.operators.find(
         (operator) => operator.name === 'Orange Money',
       );
-      assert.equal(orange.merchantNumber, '610828649');
+      assert.equal(orange.merchantNumber, '625339916');
       assert.equal(config.body.referenceRequired, true);
 
       const user = await registerUser(base, '622400001');
@@ -224,8 +225,8 @@ function suite(name, options) {
       });
       assert.equal(deposit.status, 200, JSON.stringify(deposit.body));
       assert.equal(deposit.body.status, 'pending');
-      assert.equal(deposit.body.payment.merchantNumber, '610828649');
-      assert.equal(deposit.body.payment.ussdCode, '*144*1*1*610828649*25000#');
+      assert.equal(deposit.body.payment.merchantNumber, '625339916');
+      assert.equal(deposit.body.payment.ussdCode, '*144*1*1*625339916*25000#');
       assert.equal(deposit.body.payment.referenceRequired, true);
       assert.match(deposit.body.payment.instructions.join(' '), /code secret/i);
 

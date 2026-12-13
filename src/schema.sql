@@ -4,13 +4,23 @@
 -- Les montants sont en francs guinéens (GNF), en entiers : aucune devise
 -- n'a de sous-unité en GNF, donc jamais de flottant dans les calculs.
 
+-- Un compte peut être ouvert par e-mail (connexion sans SMS) ou par
+-- téléphone (ancienne connexion SMS, conservée). Le numéro Mobile Money
+-- utilisé pour les dépôts/retraits est collecté dans le dossier KYC.
 create table if not exists users (
   id           text primary key,
-  phone        text not null unique,
+  phone        text unique,
+  email        text,
   display_name text not null,
   auth_token   text unique,
   created_at   timestamptz not null default now()
 );
+
+-- Migration douce des bases existantes : le téléphone n'est plus obligatoire
+-- et l'e-mail devient l'identifiant de connexion principal.
+alter table users alter column phone drop not null;
+alter table users add column if not exists email text;
+create unique index if not exists users_email_unique on users (email);
 
 create table if not exists wallets (
   user_id      text primary key references users(id) on delete cascade,
@@ -141,6 +151,7 @@ create table if not exists racing_tournaments (
 create table if not exists kyc_submissions (
   id                text primary key,
   user_id           text not null references users(id) on delete cascade,
+  phone             text,             -- numéro Mobile Money pour les retraits
   full_name         text not null,
   date_of_birth     date not null,
   id_type           text not null, -- national_id | passport | driving_license | consular_card
@@ -154,6 +165,9 @@ create table if not exists kyc_submissions (
   reviewed_at       timestamptz
 );
 
+-- Migration douce : le numéro Mobile Money est désormais saisi au KYC.
+alter table kyc_submissions add column if not exists phone text;
+
 create index if not exists kyc_submissions_user_idx
   on kyc_submissions (user_id, submitted_at desc);
 
@@ -162,15 +176,23 @@ create index if not exists kyc_submissions_status_idx
 
 create table if not exists login_codes (
   id          text primary key,
-  phone       text not null,
+  phone       text,
+  email       text,
   code_hash   text not null,
   expires_at  timestamptz not null,
   consumed_at timestamptz,
   created_at  timestamptz not null default now()
 );
 
+-- Migration douce : un code peut viser un téléphone (SMS) ou un e-mail.
+alter table login_codes alter column phone drop not null;
+alter table login_codes add column if not exists email text;
+
 create index if not exists login_codes_phone_idx
   on login_codes (phone, created_at desc);
+
+create index if not exists login_codes_email_idx
+  on login_codes (email, created_at desc);
 
 -- Journal d'audit des actions d'administration. Il est en ajout seul :
 -- aucune route ne le modifie ni ne le supprime. `details` garde une trace
