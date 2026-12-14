@@ -35,7 +35,11 @@
       <span id="clock">01:30</span>
     </div>
 
-    <button id="btnExit" class="icon-btn" aria-label="Quitter le match">✕</button>
+    <div id="topActions" class="top-actions">
+      <button id="btnSound" class="icon-btn sound" aria-label="Couper le son">♪</button>
+      <button id="btnPause" class="icon-btn pause" aria-label="Mettre en pause">II</button>
+      <button id="btnExit" class="icon-btn" aria-label="Quitter le match">✕</button>
+    </div>
 
     <div id="goalBanner" class="goal-banner hidden">
       <span>BUT !</span>
@@ -44,14 +48,34 @@
 
     <div id="toast" class="toast hidden"></div>
 
+    <div id="powerWrap" class="power-wrap hidden">
+      <span>PUISSANCE DU TIR</span>
+      <div class="power-track">
+        <div id="powerFill" class="power-fill"></div>
+      </div>
+    </div>
+
+    <div id="staminaWrap" class="stamina-wrap hidden">
+      <span>ENDURANCE</span>
+      <div class="stamina-track">
+        <div id="staminaFill" class="stamina-fill"></div>
+      </div>
+    </div>
+
     <div id="controls" class="hidden">
       <div id="stick" class="stick" aria-label="Joystick de déplacement">
         <div id="knob" class="knob"></div>
       </div>
       <div class="actions">
-        <button id="btnSprint" class="round ghost" aria-label="Sprint">SPRINT</button>
-        <button id="btnPass" class="round pass" aria-label="Passe">PASSE</button>
-        <button id="btnShoot" class="round shoot" aria-label="Tir">TIR</button>
+        <div class="actions-minor">
+          <button id="btnSwitch" class="pill switch" aria-label="Changer de joueur">CHANGER</button>
+          <button id="btnTackle" class="pill tackle" aria-label="Tacler ou presser">TACLE</button>
+        </div>
+        <div class="actions-main">
+          <button id="btnSprint" class="round ghost" aria-label="Sprint">SPRINT</button>
+          <button id="btnPass" class="round pass" aria-label="Passe : appui court ou maintien pour une passe en profondeur">PASSE</button>
+          <button id="btnShoot" class="round shoot" aria-label="Tir : maintiens pour charger la puissance">TIR</button>
+        </div>
       </div>
     </div>
   </div>
@@ -63,7 +87,23 @@
   <div id="startOverlay" class="overlay">
     <div class="panel">
       <div class="brand">WINNERLIFE <span>FOOTBALL</span></div>
-      <div class="crest">⚽</div>
+      <div class="poster">
+        <div class="poster-team home">
+          <span class="mini-crest">W</span>
+          <b>WINNER FC</b>
+          <small>OR · DOMICILE</small>
+        </div>
+        <div class="poster-vs">
+          <span>NIGHT CUP</span>
+          <strong>VS</strong>
+          <em>5 CONTRE 5</em>
+        </div>
+        <div class="poster-team away">
+          <span class="mini-crest">A</span>
+          <b>ARENA UTD</b>
+          <small>VIOLET · VISITEUR</small>
+        </div>
+      </div>
       <h1>MATCH 5 CONTRE 5</h1>
       <p>
         Mène ton équipe sur le terrain. Passe, dribble et marque avant le
@@ -71,13 +111,28 @@
       </p>
       <div class="hints">
         <span><b>Joystick</b> déplacement</span>
-        <span><b>PASSE</b> combiné</span>
-        <span><b>TIR</b> finition</span>
         <span><b>SPRINT</b> accélération</span>
+        <span><b>PASSE</b> appui court · maintiens pour la profondeur</span>
+        <span><b>TIR</b> maintiens pour charger la puissance</span>
+        <span><b>TACLE</b> récupère le ballon</span>
+        <span><b>CHANGER</b> prends le joueur le plus proche</span>
+        <span><b>ENDURANCE</b> gère tes sprints</span>
+        <span><b>FAUTES</b> cartons et coups francs</span>
+      </div>
+      <div id="difficulty" class="difficulty" role="group" aria-label="Niveau de difficulté">
+        <button type="button" class="diff-btn" data-diff="0">FACILE</button>
+        <button type="button" class="diff-btn active" data-diff="1">NORMAL</button>
+        <button type="button" class="diff-btn" data-diff="2">DIFFICILE</button>
+      </div>
+      <div class="formation-label">FORMATION</div>
+      <div id="formation" class="formation" role="group" aria-label="Formation de l'équipe">
+        <button type="button" class="form-btn active" data-formation="2-1-1" aria-pressed="true">2-1-1</button>
+        <button type="button" class="form-btn" data-formation="1-2-1" aria-pressed="false">1-2-1</button>
+        <button type="button" class="form-btn" data-formation="3-1" aria-pressed="false">3-1</button>
       </div>
       <button id="btnStart" class="btn gold">COUP D'ENVOI</button>
       <button id="btnPenalties" class="btn ghost hidden">Défi tirs au but</button>
-      <div class="fine">3 minutes • 2 mi-temps • IA</div>
+      <div id="finePrint" class="fine">3 minutes • 2 mi-temps • IA NORMAL</div>
     </div>
   </div>
 
@@ -87,8 +142,27 @@
       <h1 id="endTitle">VICTOIRE</h1>
       <div id="endScore" class="end-score">0 — 0</div>
       <p id="endText"></p>
+      <div id="endStats" class="pause-stats end-stats"></div>
       <button id="btnReplay" class="btn gold">REJOUER</button>
       <button id="btnEndExit" class="btn ghost">QUITTER</button>
+    </div>
+  </div>
+
+  <div id="pauseOverlay" class="overlay pause hidden">
+    <div class="panel pause-panel">
+      <div class="brand">MATCH EN PAUSE</div>
+      <h1>PAUSE</h1>
+      <div id="pauseInfo" class="pause-info"></div>
+      <div id="pauseStats" class="pause-stats"></div>
+      <div class="subs-head">
+        <span>REMPLAÇANTS</span>
+        <b id="subsLeft">0 / 3</b>
+      </div>
+      <div id="benchList" class="bench-list"></div>
+      <div id="subsNote" class="subs-note"></div>
+      <button id="btnResume" class="btn gold">REPRENDRE</button>
+      <button id="btnMutePause" class="btn ghost">SON : ACTIVÉ</button>
+      <button id="btnPauseExit" class="btn ghost">QUITTER LE MATCH</button>
     </div>
   </div>
 
