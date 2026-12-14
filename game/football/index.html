@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="theme-color" content="#070510" />
+  <title>WinnerLife Football 3D</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div id="hud" class="hidden">
+    <div id="scoreboard">
+      <div class="team home">
+        <i class="dot"></i>
+        <span>WINNER FC</span>
+      </div>
+      <div class="score">
+        <b id="scoreHome">0</b>
+        <em>:</em>
+        <b id="scoreAway">0</b>
+      </div>
+      <div class="team away">
+        <span>ARENA UTD</span>
+        <i class="dot"></i>
+      </div>
+    </div>
+    <div id="matchMeta">
+      <span id="halfLabel">1RE MI-TEMPS</span>
+      <span class="sep">•</span>
+      <span id="clock">01:30</span>
+    </div>
+
+    <button id="btnExit" class="icon-btn" aria-label="Quitter le match">✕</button>
+
+    <div id="goalBanner" class="goal-banner hidden">
+      <span>BUT !</span>
+      <small id="goalTeam"></small>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <div id="controls" class="hidden">
+      <div id="stick" class="stick" aria-label="Joystick de déplacement">
+        <div id="knob" class="knob"></div>
+      </div>
+      <div class="actions">
+        <button id="btnSprint" class="round ghost" aria-label="Sprint">SPRINT</button>
+        <button id="btnPass" class="round pass" aria-label="Passe">PASSE</button>
+        <button id="btnShoot" class="round shoot" aria-label="Tir">TIR</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="rotateHint" class="rotate-hint hidden">
+    ↻ Passe en paysage pour une meilleure vue
+  </div>
+
+  <div id="startOverlay" class="overlay">
+    <div class="panel">
+      <div class="brand">WINNERLIFE <span>FOOTBALL</span></div>
+      <div class="crest">⚽</div>
+      <h1>MATCH 5 CONTRE 5</h1>
+      <p>
+        Mène ton équipe sur le terrain. Passe, dribble et marque avant le
+        coup de sifflet final.
+      </p>
+      <div class="hints">
+        <span><b>Joystick</b> déplacement</span>
+        <span><b>PASSE</b> combiné</span>
+        <span><b>TIR</b> finition</span>
+        <span><b>SPRINT</b> accélération</span>
+      </div>
+      <button id="btnStart" class="btn gold">COUP D'ENVOI</button>
+      <button id="btnPenalties" class="btn ghost hidden">Défi tirs au but</button>
+      <div class="fine">3 minutes • 2 mi-temps • IA</div>
+    </div>
+  </div>
+
+  <div id="endOverlay" class="overlay hidden">
+    <div class="panel">
+      <div class="brand" id="endBrand">COUP DE SIFFLET</div>
+      <h1 id="endTitle">VICTOIRE</h1>
+      <div id="endScore" class="end-score">0 — 0</div>
+      <p id="endText"></p>
+      <button id="btnReplay" class="btn gold">REJOUER</button>
+      <button id="btnEndExit" class="btn ghost">QUITTER</button>
+    </div>
+  </div>
+
+  <script src="./vendor/three.min.js"></script>
+  <script src="./game.js"></script>
+</body>
+</html>
