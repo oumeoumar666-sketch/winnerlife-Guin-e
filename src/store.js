@@ -389,6 +389,10 @@ class MemoryStore {
     this.wallets = new Map();
     this.transactions = new Map();
     this.casinoBets = new Map();
+    this.aviatorRounds = new Map();
+    this.aviatorBets = new Map();
+    this.aviatorBetKeys = new Map();
+    this.aviatorRoundUsers = new Map();
     this.tournaments = new Map();
     this.entries = new Map();
     this.games = new Map();
@@ -432,6 +436,7 @@ class MemoryStore {
       email: null,
       displayName: displayNameFor(phone),
       authToken: null,
+      firebaseUid: null,
       createdAt: new Date(this.clock()),
     };
     this.users.set(user.id, user);
@@ -449,6 +454,7 @@ class MemoryStore {
       email,
       displayName: displayNameForEmail(email),
       authToken: null,
+      firebaseUid: null,
       createdAt: new Date(this.clock()),
     };
     this.users.set(user.id, user);
@@ -588,6 +594,80 @@ class MemoryStore {
     return null;
   }
 
+  /**
+   * Ouvre une session après vérification d'un jeton Firebase.
+   *
+   * - un compte déjà relié par `firebaseUid` est retrouvé directement ;
+   * - sinon, on relie le compte local qui porte la même adresse e-mail ;
+   * - sinon, un nouveau compte joueur est créé.
+   *
+   * Relier un e-mail déjà utilisé par un autre UID Firebase est refusé : sans
+   * cela, deux identités Firebase pourraient accéder au même portefeuille.
+   */
+  async loginWithFirebase({ uid, email, displayName }) {
+    const firebaseUid = String(uid ?? '').trim();
+    if (!firebaseUid) {
+      throw new ApiError('invalid_firebase_token', 'Jeton Firebase invalide', 401);
+    }
+    const address = normalizeEmail(email);
+
+    let user = null;
+    for (const candidate of this.users.values()) {
+      if (candidate.firebaseUid === firebaseUid) {
+        user = candidate;
+        break;
+      }
+    }
+    if (!user) {
+      const existingId = this.usersByEmail.get(address);
+      if (existingId) {
+        user = this.users.get(existingId);
+        if (user.firebaseUid && user.firebaseUid !== firebaseUid) {
+          throw new ApiError(
+            'firebase_account_conflict',
+            'Cette adresse e-mail est déjà reliée à un autre compte Firebase.',
+            403,
+          );
+        }
+        user.firebaseUid = firebaseUid;
+      }
+    }
+
+    if (user) {
+      if (this.blockedPlayers.has(user.id)) {
+        throw new ApiError(
+          'account_blocked',
+          'Ce compte est bloqué. Contactez le support.',
+          403,
+        );
+      }
+    } else {
+      user = {
+        id: newId('user'),
+        phone: null,
+        email: address,
+        displayName:
+          String(displayName ?? '').trim() || displayNameForEmail(address),
+        authToken: null,
+        firebaseUid,
+        createdAt: new Date(this.clock()),
+      };
+      this.users.set(user.id, user);
+      this.usersByEmail.set(address, user.id);
+      this.wallets.set(user.id, 0);
+    }
+
+    user.authToken = crypto.randomBytes(32).toString('hex');
+    return {
+      userId: user.id,
+      token: user.authToken,
+      displayName: user.displayName,
+      email: user.email ?? address,
+      phone: user.phone ?? null,
+      balanceGNF: this.wallets.get(user.id) ?? 0,
+    };
+  }
+
   async getWallet(userId) {
     this._requireUser(userId);
     return this.wallets.get(userId) ?? 0;
@@ -722,6 +802,13 @@ class MemoryStore {
     let casinoStakesGNF = 0;
     let casinoPayoutsGNF = 0;
     for (const bet of this.casinoBets.values()) {
+      casinoStakesGNF += bet.stakeGNF;
+      casinoPayoutsGNF += bet.payoutGNF;
+    }
+    for (const bet of this.aviatorBets.values()) {
+      // Les manches remboursées après un redémarrage ne sont ni une mise ni
+      // un gain : elles ne doivent pas gonfler le chiffre d'affaires.
+      if (bet.status === 'refunded') continue;
       casinoStakesGNF += bet.stakeGNF;
       casinoPayoutsGNF += bet.payoutGNF;
     }
@@ -885,6 +972,259 @@ class MemoryStore {
     };
     this.casinoBets.set(`${userId}:${key}`, bet);
     return { bet, transaction, balanceGNF: balanceAfterGNF, duplicated: false };
+  }
+
+  // --- Aviator ----------------------------------------------------------
+
+  _findAviatorBetByKey(userId, key) {
+    const betId = this.aviatorBetKeys.get(`${userId}:${key}`);
+    return betId ? this.aviatorBets.get(betId) ?? null : null;
+  }
+
+  async createAviatorRound(round) {
+    const record = {
+      id: round.id,
+      seed: round.seed,
+      seedHash: round.seedHash,
+      crashCents: Number(round.crashCents),
+      status: 'waiting',
+      waitingStartedAt: new Date(round.waitingStartedAt ?? this.clock()),
+      flightStartedAt: null,
+      crashedAt: null,
+      createdAt: new Date(this.clock()),
+    };
+    this.aviatorRounds.set(record.id, record);
+    return record;
+  }
+
+  async recordAviatorFlight(roundId, at) {
+    const round = this.aviatorRounds.get(roundId);
+    if (!round) return null;
+    round.status = 'flying';
+    round.flightStartedAt = at instanceof Date ? at : new Date(at);
+    return round;
+  }
+
+  async recordAviatorCrash(roundId, { crashCents, crashedAt } = {}) {
+    const round = this.aviatorRounds.get(roundId);
+    if (!round) return null;
+    round.status = 'crashed';
+    if (Number.isInteger(crashCents)) round.crashCents = crashCents;
+    round.crashedAt =
+      crashedAt instanceof Date ? crashedAt : new Date(crashedAt ?? this.clock());
+    return round;
+  }
+
+  async closeStaleAviatorRounds() {
+    let closed = 0;
+    for (const round of this.aviatorRounds.values()) {
+      if (round.status === 'waiting' || round.status === 'flying') {
+        round.status = 'interrupted';
+        closed += 1;
+      }
+    }
+    return closed;
+  }
+
+  async recentAviatorRounds(limit = 20) {
+    return [...this.aviatorRounds.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, clampLimit(limit, 20, 100))
+      .map((round) => ({ ...round }));
+  }
+
+  async findAviatorBetByKey(userId, idempotencyKey) {
+    const key =
+      typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!key) return null;
+    return this._findAviatorBetByKey(userId, key);
+  }
+
+  async placeAviatorBet({
+    userId,
+    roundId,
+    betId,
+    amountGNF,
+    autoCashoutCents = null,
+    idempotencyKey,
+  }) {
+    this._requireUser(userId);
+    const key = normalizeIdempotencyKey(idempotencyKey);
+    const existing = this._findAviatorBetByKey(userId, key);
+    if (existing) {
+      return {
+        bet: existing,
+        balanceGNF: existing.balanceAfterGNF,
+        duplicated: true,
+      };
+    }
+    const roundKey = `${roundId}:${userId}`;
+    if (this.aviatorRoundUsers.has(roundKey)) {
+      throw new ApiError(
+        'bet_exists',
+        'Un seul pari par manche. Attendez la prochaine.',
+        409,
+      );
+    }
+    const stakeGNF = Number(amountGNF);
+    if (
+      !Number.isInteger(stakeGNF) ||
+      stakeGNF < 100 ||
+      stakeGNF > 500000
+    ) {
+      throw new ApiError('invalid_bet', 'Mise invalide : 100 à 500 000 GNF');
+    }
+    const auto =
+      autoCashoutCents == null ? null : Math.round(Number(autoCashoutCents));
+    if (
+      auto != null &&
+      (!Number.isInteger(auto) || auto < 101 || auto > 1000000)
+    ) {
+      throw new ApiError('invalid_auto_cashout', 'Encaissement automatique invalide');
+    }
+    const balance = this.wallets.get(userId) ?? 0;
+    if (balance < stakeGNF) {
+      throw new ApiError('insufficient_funds', 'Solde insuffisant');
+    }
+    const balanceAfterGNF = balance - stakeGNF;
+    this.wallets.set(userId, balanceAfterGNF);
+
+    const now = new Date(this.clock());
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'casino_bet',
+      amountGNF: -stakeGNF,
+      status: 'completed',
+      operator: null,
+      phoneNumber: null,
+      reference: 'aviator',
+      idempotencyKey: key,
+      createdAt: now,
+      settledAt: now,
+    };
+    this.transactions.set(transaction.id, transaction);
+
+    const bet = {
+      id: betId ?? newId('avbet'),
+      roundId,
+      userId,
+      stakeGNF,
+      autoCashoutCents: auto,
+      status: 'pending',
+      cashoutCents: null,
+      payoutGNF: 0,
+      netGNF: -stakeGNF,
+      balanceAfterGNF,
+      transactionId: transaction.id,
+      payoutTransactionId: null,
+      idempotencyKey: key,
+      createdAt: now,
+      settledAt: null,
+    };
+    this.aviatorBets.set(bet.id, bet);
+    this.aviatorBetKeys.set(`${userId}:${key}`, bet.id);
+    this.aviatorRoundUsers.set(roundKey, bet.id);
+    return { bet, transaction, balanceGNF: balanceAfterGNF, duplicated: false };
+  }
+
+  async settleAviatorBet({ betId, cashoutCents, payoutGNF }) {
+    const bet = this.aviatorBets.get(betId);
+    if (!bet) throw new ApiError('bet_not_found', 'Pari introuvable', 404);
+    if (bet.status === 'won') {
+      return {
+        bet,
+        transaction: bet.payoutTransactionId
+          ? this.transactions.get(bet.payoutTransactionId) ?? null
+          : null,
+        balanceGNF: bet.balanceAfterGNF,
+        duplicated: true,
+      };
+    }
+    if (bet.status !== 'pending' && bet.status !== 'settling') {
+      throw new ApiError('bet_closed', 'Ce pari est déjà réglé', 409);
+    }
+    const payout = Number(payoutGNF);
+    if (!Number.isSafeInteger(payout) || payout < 0) {
+      throw new ApiError('invalid_payout', 'Gain invalide');
+    }
+    const cents = Number(cashoutCents);
+    if (!Number.isInteger(cents) || cents < 100) {
+      throw new ApiError('invalid_payout', 'Multiplicateur invalide');
+    }
+    const balance = this.wallets.get(bet.userId) ?? 0;
+    const balanceAfterGNF = balance + payout;
+    this.wallets.set(bet.userId, balanceAfterGNF);
+
+    const now = new Date(this.clock());
+    const transaction = {
+      id: newId('tx'),
+      userId: bet.userId,
+      kind: 'casino_bet',
+      amountGNF: payout,
+      status: 'completed',
+      operator: null,
+      phoneNumber: null,
+      reference: 'aviator',
+      idempotencyKey: `${betId}:cashout`,
+      createdAt: now,
+      settledAt: now,
+    };
+    this.transactions.set(transaction.id, transaction);
+
+    bet.status = 'won';
+    bet.cashoutCents = cents;
+    bet.payoutGNF = payout;
+    bet.netGNF = payout - bet.stakeGNF;
+    bet.balanceAfterGNF = balanceAfterGNF;
+    bet.payoutTransactionId = transaction.id;
+    bet.settledAt = now;
+    return { bet, transaction, balanceGNF: balanceAfterGNF, duplicated: false };
+  }
+
+  async loseAviatorBets(roundId) {
+    let lost = 0;
+    const now = new Date(this.clock());
+    for (const bet of this.aviatorBets.values()) {
+      if (bet.roundId !== roundId || bet.status !== 'pending') continue;
+      bet.status = 'lost';
+      bet.settledAt = now;
+      lost += 1;
+    }
+    return lost;
+  }
+
+  async refundPendingAviatorBets() {
+    let refunded = 0;
+    const now = new Date(this.clock());
+    for (const bet of this.aviatorBets.values()) {
+      if (bet.status !== 'pending') continue;
+      const balance = this.wallets.get(bet.userId) ?? 0;
+      const balanceAfterGNF = balance + bet.stakeGNF;
+      this.wallets.set(bet.userId, balanceAfterGNF);
+      const transaction = {
+        id: newId('tx'),
+        userId: bet.userId,
+        kind: 'casino_bet',
+        amountGNF: bet.stakeGNF,
+        status: 'completed',
+        operator: null,
+        phoneNumber: null,
+        reference: 'aviator',
+        idempotencyKey: `${bet.id}:refund`,
+        createdAt: now,
+        settledAt: now,
+      };
+      this.transactions.set(transaction.id, transaction);
+      bet.status = 'refunded';
+      bet.payoutGNF = bet.stakeGNF;
+      bet.netGNF = 0;
+      bet.balanceAfterGNF = balanceAfterGNF;
+      bet.payoutTransactionId = transaction.id;
+      bet.settledAt = now;
+      refunded += 1;
+    }
+    return refunded;
   }
 
   async createDeposit({ userId, amountGNF, operator, phoneNumber, idempotencyKey }) {
@@ -1797,6 +2137,100 @@ class PostgresStore {
     });
   }
 
+  /**
+   * Session après vérification d'un jeton Firebase (e-mail + mot de passe).
+   * La liaison se fait par UID Firebase, puis par e-mail ; un conflit d'UID
+   * est refusé pour ne jamais partager un portefeuille entre deux identités.
+   */
+  async loginWithFirebase({ uid, email, displayName }) {
+    const firebaseUid = String(uid ?? '').trim();
+    if (!firebaseUid) {
+      throw new ApiError('invalid_firebase_token', 'Jeton Firebase invalide', 401);
+    }
+    const address = normalizeEmail(email);
+
+    return withTransaction(this.pool, async (client) => {
+      let user = (
+        await client.query(
+          'select * from users where firebase_uid = $1 for update',
+          [firebaseUid],
+        )
+      ).rows[0];
+
+      if (!user) {
+        user = (
+          await client.query('select * from users where email = $1 for update', [
+            address,
+          ])
+        ).rows[0];
+        if (user) {
+          if (user.firebase_uid && user.firebase_uid !== firebaseUid) {
+            throw new ApiError(
+              'firebase_account_conflict',
+              'Cette adresse e-mail est déjà reliée à un autre compte Firebase.',
+              403,
+            );
+          }
+          await client.query(
+            'update users set firebase_uid = $1 where id = $2',
+            [firebaseUid, user.id],
+          );
+          user.firebase_uid = firebaseUid;
+        }
+      }
+
+      if (user) {
+        const blocked = await client.query(
+          'select 1 from player_blocks where user_id = $1',
+          [user.id],
+        );
+        if (blocked.rowCount) {
+          throw new ApiError(
+            'account_blocked',
+            'Ce compte est bloqué. Contactez le support.',
+            403,
+          );
+        }
+      } else {
+        const id = newId('user');
+        const created = await client.query(
+          `insert into users (id, email, display_name, firebase_uid)
+           values ($1, $2, $3, $4)
+           returning *`,
+          [
+            id,
+            address,
+            String(displayName ?? '').trim() || displayNameForEmail(address),
+            firebaseUid,
+          ],
+        );
+        user = created.rows[0];
+        await client.query(
+          'insert into wallets (user_id, balance_gnf) values ($1, 0)',
+          [id],
+        );
+      }
+
+      const token = crypto.randomBytes(32).toString('hex');
+      await client.query('update users set auth_token = $1 where id = $2', [
+        token,
+        user.id,
+      ]);
+      const wallet = await client.query(
+        'select balance_gnf from wallets where user_id = $1',
+        [user.id],
+      );
+      return {
+        userId: user.id,
+        token,
+        displayName: user.display_name,
+        email: user.email ?? address,
+        phone: user.phone ?? null,
+        balanceGNF: Number(wallet.rows[0]?.balance_gnf ?? 0),
+      };
+    });
+  }
+
   async findUserByToken(token) {
     if (!token) return null;
     const result = await this.pool.query(
@@ -1973,6 +2407,8 @@ class PostgresStore {
          (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'withdrawal' and status = 'completed') as total_withdrawals,
          (select coalesce(sum(stake_gnf), 0) from casino_bets) as casino_stakes,
          (select coalesce(sum(payout_gnf), 0) from casino_bets) as casino_payouts,
+         (select coalesce(sum(stake_gnf), 0) from aviator_bets where status <> 'refunded') as aviator_stakes,
+         (select coalesce(sum(payout_gnf), 0) from aviator_bets where status <> 'refunded') as aviator_payouts,
          (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'entry_fee' and status = 'completed') as entry_fees,
          (select coalesce(sum(amount_gnf), 0) from transactions where kind = 'tournament_prize' and status = 'completed') as prizes_paid,
          (select coalesce(sum(-amount_gnf), 0) from transactions where kind = 'withdrawal' and status = 'pending') as pending_withdrawals_gnf,
@@ -1993,8 +2429,10 @@ class PostgresStore {
       }))
       .sort((a, b) => b.depositsGNF - a.depositsGNF);
 
-    const casinoStakesGNF = Number(row.casino_stakes);
-    const casinoPayoutsGNF = Number(row.casino_payouts);
+    const casinoStakesGNF =
+      Number(row.casino_stakes) + Number(row.aviator_stakes ?? 0);
+    const casinoPayoutsGNF =
+      Number(row.casino_payouts) + Number(row.aviator_payouts ?? 0);
     const entryFeesGNF = Number(row.entry_fees);
     const prizesPaidGNF = Number(row.prizes_paid);
     const casinoRevenueGNF = casinoStakesGNF - casinoPayoutsGNF;
@@ -2223,6 +2661,352 @@ class PostgresStore {
         balanceGNF: balanceAfterGNF,
         duplicated: false,
       };
+    });
+  }
+
+  // --- Aviator ----------------------------------------------------------
+
+  _mapAviatorBet(row) {
+    return {
+      id: row.id,
+      roundId: row.round_id,
+      userId: row.user_id,
+      stakeGNF: Number(row.stake_gnf),
+      autoCashoutCents:
+        row.auto_cashout_cents == null
+          ? null
+          : Number(row.auto_cashout_cents),
+      status: row.status,
+      cashoutCents:
+        row.cashout_cents == null ? null : Number(row.cashout_cents),
+      payoutGNF: Number(row.payout_gnf),
+      netGNF: Number(row.net_gnf),
+      balanceAfterGNF: Number(row.balance_after_gnf),
+      transactionId: row.transaction_id ?? null,
+      payoutTransactionId: row.payout_transaction_id ?? null,
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+      settledAt: row.settled_at,
+    };
+  }
+
+  async createAviatorRound(round) {
+    const result = await this.pool.query(
+      `insert into aviator_rounds
+         (id, seed, seed_hash, crash_cents, status, waiting_started_at)
+       values ($1, $2, $3, $4, 'waiting', $5)
+       on conflict (id) do nothing
+       returning *`,
+      [
+        round.id,
+        round.seed,
+        round.seedHash,
+        Number(round.crashCents),
+        round.waitingStartedAt instanceof Date
+          ? round.waitingStartedAt
+          : new Date(round.waitingStartedAt ?? Date.now()),
+      ],
+    );
+    return result.rowCount ? result.rows[0] : null;
+  }
+
+  async recordAviatorFlight(roundId, at) {
+    await this.pool.query(
+      `update aviator_rounds
+          set status = 'flying', flight_started_at = $2
+        where id = $1`,
+      [roundId, at instanceof Date ? at : new Date(at)],
+    );
+  }
+
+  async recordAviatorCrash(roundId, { crashCents, crashedAt } = {}) {
+    await this.pool.query(
+      `update aviator_rounds
+          set status = 'crashed',
+              crash_cents = coalesce($2, crash_cents),
+              crashed_at = $3
+        where id = $1`,
+      [
+        roundId,
+        Number.isInteger(crashCents) ? crashCents : null,
+        crashedAt instanceof Date ? crashedAt : new Date(crashedAt ?? Date.now()),
+      ],
+    );
+  }
+
+  async closeStaleAviatorRounds() {
+    const result = await this.pool.query(
+      `update aviator_rounds
+          set status = 'interrupted'
+        where status in ('waiting', 'flying')`,
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async recentAviatorRounds(limit = 20) {
+    const result = await this.pool.query(
+      `select * from aviator_rounds
+        order by created_at desc
+        limit $1`,
+      [clampLimit(limit, 20, 100)],
+    );
+    return result.rows.map((row) => ({
+      id: row.id,
+      seed: row.seed,
+      seedHash: row.seed_hash,
+      crashCents: Number(row.crash_cents),
+      status: row.status,
+      waitingStartedAt: row.waiting_started_at,
+      flightStartedAt: row.flight_started_at,
+      crashedAt: row.crashed_at,
+      createdAt: row.created_at,
+    }));
+  }
+
+  async findAviatorBetByKey(userId, idempotencyKey) {
+    const key =
+      typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!key) return null;
+    const result = await this.pool.query(
+      'select * from aviator_bets where user_id = $1 and idempotency_key = $2',
+      [userId, key],
+    );
+    return result.rowCount ? this._mapAviatorBet(result.rows[0]) : null;
+  }
+
+  async placeAviatorBet({
+    userId,
+    roundId,
+    betId,
+    amountGNF,
+    autoCashoutCents = null,
+    idempotencyKey,
+  }) {
+    const key = normalizeIdempotencyKey(idempotencyKey);
+    const stakeGNF = Number(amountGNF);
+    if (!Number.isInteger(stakeGNF) || stakeGNF < 100 || stakeGNF > 500000) {
+      throw new ApiError('invalid_bet', 'Mise invalide : 100 à 500 000 GNF');
+    }
+    const auto =
+      autoCashoutCents == null ? null : Math.round(Number(autoCashoutCents));
+    if (
+      auto != null &&
+      (!Number.isInteger(auto) || auto < 101 || auto > 1000000)
+    ) {
+      throw new ApiError(
+        'invalid_auto_cashout',
+        'Encaissement automatique invalide',
+      );
+    }
+
+    return withTransaction(this.pool, async (client) => {
+      const existing = await client.query(
+        'select * from aviator_bets where user_id = $1 and idempotency_key = $2',
+        [userId, key],
+      );
+      if (existing.rowCount) {
+        const bet = this._mapAviatorBet(existing.rows[0]);
+        return {
+          bet,
+          transaction: null,
+          balanceGNF: bet.balanceAfterGNF,
+          duplicated: true,
+        };
+      }
+
+      const sameRound = await client.query(
+        'select 1 from aviator_bets where round_id = $1 and user_id = $2',
+        [roundId, userId],
+      );
+      if (sameRound.rowCount) {
+        throw new ApiError(
+          'bet_exists',
+          'Un seul pari par manche. Attendez la prochaine.',
+          409,
+        );
+      }
+
+      const balance = await this._lockWallet(client, userId);
+      if (balance < stakeGNF) {
+        throw new ApiError('insufficient_funds', 'Solde insuffisant');
+      }
+      const balanceAfterGNF = balance - stakeGNF;
+      await client.query(
+        `update wallets
+            set balance_gnf = balance_gnf - $1::bigint, updated_at = now()
+          where user_id = $2`,
+        [stakeGNF, userId],
+      );
+
+      const transactionId = newId('tx');
+      const insertedTransaction = await client.query(
+        `insert into transactions
+           (id, user_id, kind, amount_gnf, status, reference, idempotency_key, settled_at)
+         values ($1, $2, 'casino_bet', $3::bigint, 'completed', 'aviator', $4, now())
+         returning *`,
+        [transactionId, userId, -stakeGNF, key],
+      );
+
+      const id = betId ?? newId('avbet');
+      const inserted = await client.query(
+        `insert into aviator_bets
+           (id, round_id, user_id, stake_gnf, auto_cashout_cents, status,
+            payout_gnf, net_gnf, balance_after_gnf, transaction_id,
+            idempotency_key)
+         values ($1, $2, $3, $4::bigint, $5, 'pending',
+                 0, $6::bigint, $7::bigint, $8, $9)
+         returning *`,
+        [
+          id,
+          roundId,
+          userId,
+          stakeGNF,
+          auto,
+          -stakeGNF,
+          balanceAfterGNF,
+          transactionId,
+          key,
+        ],
+      );
+
+      return {
+        bet: this._mapAviatorBet(inserted.rows[0]),
+        transaction: this._mapTransaction(insertedTransaction.rows[0]),
+        balanceGNF: balanceAfterGNF,
+        duplicated: false,
+      };
+    });
+  }
+
+  async settleAviatorBet({ betId, cashoutCents, payoutGNF }) {
+    const payout = Number(payoutGNF);
+    if (!Number.isSafeInteger(payout) || payout < 0) {
+      throw new ApiError('invalid_payout', 'Gain invalide');
+    }
+    const cents = Number(cashoutCents);
+    if (!Number.isInteger(cents) || cents < 100) {
+      throw new ApiError('invalid_payout', 'Multiplicateur invalide');
+    }
+
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from aviator_bets where id = $1 for update',
+        [betId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('bet_not_found', 'Pari introuvable', 404);
+      }
+      const bet = this._mapAviatorBet(found.rows[0]);
+      if (bet.status === 'won') {
+        let transaction = null;
+        if (bet.payoutTransactionId) {
+          const existing = await client.query(
+            'select * from transactions where id = $1',
+            [bet.payoutTransactionId],
+          );
+          transaction = existing.rowCount
+            ? this._mapTransaction(existing.rows[0])
+            : null;
+        }
+        return {
+          bet,
+          transaction,
+          balanceGNF: bet.balanceAfterGNF,
+          duplicated: true,
+        };
+      }
+      if (bet.status !== 'pending' && bet.status !== 'settling') {
+        throw new ApiError('bet_closed', 'Ce pari est déjà réglé', 409);
+      }
+
+      const balance = await this._lockWallet(client, bet.userId);
+      const balanceAfterGNF = balance + payout;
+      await client.query(
+        `update wallets
+            set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+          where user_id = $2`,
+        [payout, bet.userId],
+      );
+
+      const transactionId = newId('tx');
+      const insertedTransaction = await client.query(
+        `insert into transactions
+           (id, user_id, kind, amount_gnf, status, reference, idempotency_key, settled_at)
+         values ($1, $2, 'casino_bet', $3::bigint, 'completed', 'aviator', $4, now())
+         returning *`,
+        [transactionId, bet.userId, payout, `${betId}:cashout`],
+      );
+
+      const updated = await client.query(
+        `update aviator_bets
+            set status = 'won',
+                cashout_cents = $2,
+                payout_gnf = $3::bigint,
+                net_gnf = $3::bigint - stake_gnf,
+                balance_after_gnf = $4::bigint,
+                payout_transaction_id = $5,
+                settled_at = now()
+          where id = $1
+          returning *`,
+        [betId, cents, payout, balanceAfterGNF, transactionId],
+      );
+
+      return {
+        bet: this._mapAviatorBet(updated.rows[0]),
+        transaction: this._mapTransaction(insertedTransaction.rows[0]),
+        balanceGNF: balanceAfterGNF,
+        duplicated: false,
+      };
+    });
+  }
+
+  async loseAviatorBets(roundId) {
+    const result = await this.pool.query(
+      `update aviator_bets
+          set status = 'lost', settled_at = now()
+        where round_id = $1 and status = 'pending'`,
+      [roundId],
+    );
+    return result.rowCount ?? 0;
+  }
+
+  async refundPendingAviatorBets() {
+    return withTransaction(this.pool, async (client) => {
+      const pending = await client.query(
+        `select * from aviator_bets where status = 'pending' for update`,
+      );
+      let refunded = 0;
+      for (const row of pending.rows) {
+        const bet = this._mapAviatorBet(row);
+        const balance = await this._lockWallet(client, bet.userId);
+        const balanceAfterGNF = balance + bet.stakeGNF;
+        await client.query(
+          `update wallets
+              set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+            where user_id = $2`,
+          [bet.stakeGNF, bet.userId],
+        );
+        const transactionId = newId('tx');
+        await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference, idempotency_key, settled_at)
+           values ($1, $2, 'casino_bet', $3::bigint, 'completed', 'aviator', $4, now())`,
+          [transactionId, bet.userId, bet.stakeGNF, `${bet.id}:refund`],
+        );
+        await client.query(
+          `update aviator_bets
+              set status = 'refunded',
+                  payout_gnf = stake_gnf,
+                  net_gnf = 0,
+                  balance_after_gnf = $2::bigint,
+                  payout_transaction_id = $3,
+                  settled_at = now()
+            where id = $1`,
+          [bet.id, balanceAfterGNF, transactionId],
+        );
+        refunded += 1;
+      }
+      return refunded;
     });
   }
 

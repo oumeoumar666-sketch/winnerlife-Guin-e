@@ -7,6 +7,7 @@
 const express = require('express');
 const { ApiError } = require('./store');
 const casino = require('./casino');
+const { toAutoCashoutCents } = require('./aviator');
 const { loginSmsMessage } = require('./sms');
 const {
   loginEmailSubject,
@@ -100,6 +101,21 @@ function serializeCasinoBet(stored) {
   };
 }
 
+/** Pari Aviator relu depuis la base (rejeu idempotent). */
+function serializeStoredAviatorBet(bet) {
+  if (!bet) return null;
+  return {
+    id: bet.id,
+    stakeGNF: bet.stakeGNF,
+    autoCashout:
+      bet.autoCashoutCents == null ? null : bet.autoCashoutCents / 100,
+    status: bet.status,
+    cashoutMultiplier:
+      bet.cashoutCents == null ? null : bet.cashoutCents / 100,
+    payoutGNF: bet.payoutGNF ?? 0,
+  };
+}
+
 function serializeTournament(tournament) {
   return {
     id: tournament.id,
@@ -169,6 +185,8 @@ function serializeAuditEntry(entry) {
  * @param {object|null} options.sms       expéditeur SMS (null = non configuré)
  * @param {object|null} options.email     expéditeur e-mail (null = non configuré)
  * @param {boolean} options.smsLoginEnabled  connexion par SMS autorisée
+ * @param {object|null} options.firebase  vérificateur Firebase Auth (null = désactivé)
+ * @param {object|null} options.firebasePublicConfig configuration publique Firebase
  */
 function createApi({
   store,
@@ -179,6 +197,9 @@ function createApi({
   email = null,
   smsLoginEnabled = true,
   smsBlockedMessage = 'Connexion indisponible. Réessayez par e-mail.',
+  aviator = null,
+  firebase = null,
+  firebasePublicConfig = null,
 }) {
   const router = express.Router();
 
@@ -316,6 +337,7 @@ function createApi({
       storage: store.constructor.name,
       sms: sms?.name ?? 'none',
       email: email?.name ?? 'none',
+      firebase: firebase?.enabled ? firebase.projectId : 'none',
       smsLoginEnabled: Boolean(smsLoginEnabled),
       devCodes,
       time: new Date().toISOString(),
@@ -332,6 +354,10 @@ function createApi({
       smsLoginEnabled: Boolean(smsLoginEnabled),
       smsBlockedMessage,
       codeLength: 6,
+      // Firebase Authentication est optionnel : tant que le projet n'est pas
+      // configuré, l'application conserve la connexion par code OTP.
+      firebaseLoginEnabled: Boolean(firebase?.enabled),
+      firebase: firebase?.enabled ? firebasePublicConfig : null,
     });
   });
 
@@ -409,6 +435,53 @@ function createApi({
       res.json({ success: true, ...result });
     } catch (error) {
       next(error);
+    }
+  });
+
+  // --- Authentification Firebase (e-mail + mot de passe) -------------------
+  //
+  // Le client obtient un jeton d'identité auprès de Firebase, puis l'échange
+  // ici contre une session WinnerLife. Le backend vérifie la signature, le
+  // projet, l'expiration et l'adresse vérifiée avant toute écriture.
+  router.post('/auth/firebase', async (req, res, next) => {
+    try {
+      if (!firebase?.enabled) {
+        return res.status(503).json({
+          success: false,
+          error: 'La connexion Firebase n’est pas configurée.',
+          code: 'firebase_unavailable',
+        });
+      }
+
+      const identity = await firebase.verify(req.body?.idToken);
+      const result = await store.loginWithFirebase(identity);
+
+      try {
+        await store.recordAdminAudit({
+          actor: 'système',
+          action: 'auth.firebase_login',
+          targetType: 'auth',
+          targetId: maskEmail(result.email),
+          method: 'POST',
+          path: '/auth/firebase',
+          statusCode: 200,
+          details: {
+            email: maskEmail(result.email),
+            channel: 'FIREBASE',
+            firebaseProject: identity.projectId,
+          },
+        });
+      } catch (error) {
+        console.error('[audit] connexion Firebase non journalisée :', error.message);
+      }
+
+      return res.json({
+        success: true,
+        provider: 'firebase',
+        ...result,
+      });
+    } catch (error) {
+      return next(error);
     }
   });
 
@@ -703,7 +776,11 @@ function createApi({
   // --- Casino et courses virtuelles --------------------------------------
 
   router.get('/casino/config', (req, res) => {
-    res.json({ success: true, ...casino.publicConfig() });
+    res.json({
+      success: true,
+      ...casino.publicConfig(),
+      aviator: aviator ? aviator.config : null,
+    });
   });
 
   router.get('/casino/racing/events', (req, res) => {
@@ -757,6 +834,160 @@ function createApi({
       });
       res.json(serializeCasinoBet(stored));
     } catch (error) {
+      next(error);
+    }
+  });
+
+  // --- Aviator (crash) ---------------------------------------------------
+
+  router.get('/casino/aviator/state', requireAuth, async (req, res, next) => {
+    try {
+      if (!aviator) {
+        throw new ApiError(
+          'aviator_unavailable',
+          'Aviator est momentanément indisponible',
+          503,
+        );
+      }
+      const snapshot = aviator.snapshot(aviator.now(), req.user.id);
+      const balanceGNF = await store.getWallet(req.user.id);
+      res.json({ success: true, ...snapshot, balanceGNF });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/casino/aviator/bet', requireAuth, async (req, res, next) => {
+    try {
+      if (!aviator) {
+        throw new ApiError(
+          'aviator_unavailable',
+          'Aviator est momentanément indisponible',
+          503,
+        );
+      }
+      const key = idempotencyKeyOf(req);
+      const existing = await store.findAviatorBetByKey(req.user.id, key);
+      if (existing) {
+        return res.json({
+          success: true,
+          bet: serializeStoredAviatorBet(existing),
+          roundId: existing.roundId,
+          newBalanceGNF: existing.balanceAfterGNF,
+          duplicated: true,
+          phase: aviator.phase,
+        });
+      }
+
+      const autoCashoutCents = toAutoCashoutCents(req.body?.autoCashout);
+      let placed;
+      try {
+        placed = aviator.placeBet({
+          userId: req.user.id,
+          name: req.user.displayName,
+          stakeGNF: req.body?.amountGNF,
+          autoCashoutCents,
+        });
+      } catch (error) {
+        // Deux clics simultanés : le second retrouve le pari déjà validé.
+        if (error.code === 'bet_exists') {
+          const fallback = await store.findAviatorBetByKey(req.user.id, key);
+          if (fallback) {
+            return res.json({
+              success: true,
+              bet: serializeStoredAviatorBet(fallback),
+              roundId: fallback.roundId,
+              newBalanceGNF: fallback.balanceAfterGNF,
+              duplicated: true,
+              phase: aviator.phase,
+            });
+          }
+        }
+        throw error;
+      }
+
+      let stored;
+      try {
+        stored = await store.placeAviatorBet({
+          userId: req.user.id,
+          roundId: aviator.roundId,
+          betId: placed.id,
+          amountGNF: placed.stakeGNF,
+          autoCashoutCents,
+          idempotencyKey: key,
+        });
+      } catch (error) {
+        aviator.removeBet(req.user.id);
+        throw error;
+      }
+
+      if (stored.duplicated) {
+        // Une requête concurrente a déjà enregistré ce pari : on aligne
+        // l'identifiant en mémoire sur celui de la base.
+        placed.id = stored.bet.id;
+      }
+      res.json({
+        success: true,
+        bet: {
+          ...serializeStoredAviatorBet(stored.bet),
+          name: placed.name,
+        },
+        roundId: stored.bet.roundId,
+        newBalanceGNF: stored.balanceGNF,
+        duplicated: stored.duplicated,
+        phase: aviator.phase,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/casino/aviator/cashout', requireAuth, async (req, res, next) => {
+    let quote = null;
+    try {
+      if (!aviator) {
+        throw new ApiError(
+          'aviator_unavailable',
+          'Aviator est momentanément indisponible',
+          503,
+        );
+      }
+      quote = aviator.cashOut(req.user.id);
+      if (quote.duplicated) {
+        return res.json({
+          success: true,
+          duplicated: true,
+          betId: quote.betId,
+          multiplier: quote.cashoutCents / 100,
+          payoutGNF: quote.payoutGNF,
+          newBalanceGNF: await store.getWallet(req.user.id),
+          phase: aviator.phase,
+        });
+      }
+
+      const stored = await store.settleAviatorBet({
+        betId: quote.betId,
+        cashoutCents: quote.cashoutCents,
+        payoutGNF: quote.payoutGNF,
+      });
+      aviator.confirmCashout(quote.betId);
+      res.json({
+        success: true,
+        duplicated: stored.duplicated,
+        betId: quote.betId,
+        stakeGNF: quote.stakeGNF,
+        multiplier: quote.cashoutCents / 100,
+        payoutGNF: quote.payoutGNF,
+        newBalanceGNF: stored.balanceGNF,
+        transaction: stored.transaction
+          ? serializeTransaction(stored.transaction)
+          : null,
+        phase: aviator.phase,
+      });
+    } catch (error) {
+      if (quote && !quote.duplicated) {
+        aviator.cancelCashout(quote.betId);
+      }
       next(error);
     }
   });

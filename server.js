@@ -18,6 +18,8 @@ const { createStore } = require('./src/store');
 const { createApi } = require('./src/api');
 const { createSmsSenderFromEnv } = require('./src/sms');
 const { createEmailSenderFromEnv } = require('./src/email');
+const { createFirebaseFromEnv } = require('./src/firebase_auth');
+const { AviatorEngine, createAviatorRunner } = require('./src/aviator');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
@@ -49,12 +51,25 @@ async function buildServer(options = {}) {
     requireKyc =
       process.env.KYC_REQUIRED === '1' ||
       (process.env.KYC_REQUIRED !== '0' && process.env.NODE_ENV === 'production'),
+    aviator: aviatorOptions = {},
+    firebase = undefined,
+    firebasePublicConfig = undefined,
   } = options;
 
   // Le code ne revient jamais à l'application joueur.
   const smsSender = sms === undefined ? createSmsSenderFromEnv() : sms;
   const emailSender =
     email === undefined ? createEmailSenderFromEnv() : email;
+  // Firebase Authentication est facultatif. Tant que FIREBASE_PROJECT_ID
+  // n'est pas renseigné, le vérificateur est désactivé et l'OTP local reste
+  // le seul chemin de connexion.
+  const firebaseEnv =
+    firebase === undefined ? createFirebaseFromEnv() : null;
+  const firebaseVerifier = firebase === undefined ? firebaseEnv.verifier : firebase;
+  const firebaseConfig =
+    firebasePublicConfig === undefined
+      ? firebaseEnv?.publicConfig ?? null
+      : firebasePublicConfig;
   // La connexion SMS est bloquée par défaut en production (coût Orange).
   // Elle reste activable par SMS_LOGIN_ENABLED=1 pour les tests ou un retour
   // temporaire. En développement, elle reste disponible sauf SMS_LOGIN_ENABLED=0.
@@ -82,6 +97,14 @@ async function buildServer(options = {}) {
   app.use(['/api/kyc', '/kyc'], express.json({ limit: '6mb' }));
   app.use(express.json({ limit: '32kb' }));
 
+  // Aviator tourne en continu : une manche d'attente, un vol, un crash, puis
+  // la manche suivante. Le moteur ne touche jamais au portefeuille lui-même.
+  const aviatorEngine = new AviatorEngine({ ...aviatorOptions });
+  const aviatorRunner = createAviatorRunner({
+    engine: aviatorEngine,
+    store,
+  });
+
   const api = createApi({
     store,
     adminToken,
@@ -90,6 +113,9 @@ async function buildServer(options = {}) {
     smsLoginEnabled: allowSmsLogin,
     exposeCodes: testCodeExposure,
     devCodes: testCodeExposure,
+    aviator: aviatorEngine,
+    firebase: firebaseVerifier,
+    firebasePublicConfig: firebaseConfig,
   });
   app.use('/api', api);
   app.use('/', api);
@@ -160,6 +186,11 @@ async function buildServer(options = {}) {
     }),
   );
 
+  // Démarre Aviator une fois les routes montées : les premières écritures en
+  // base ont lieu immédiatement, sans attendre la première connexion.
+  await aviatorRunner.boot();
+  aviatorRunner.start();
+
   app.use((req, res) => {
     res.status(404).json({ success: false, error: 'Route inconnue', code: 'not_found' });
   });
@@ -185,6 +216,7 @@ async function buildServer(options = {}) {
   const racingRealtime = attachRacingRealtime({ io, racing });
 
   server.on('close', () => {
+    aviatorRunner.dispose();
     realtime.dispose();
     racingRealtime.dispose();
     racing.dispose();
@@ -198,10 +230,13 @@ async function buildServer(options = {}) {
     store,
     games,
     racing,
+    aviator: aviatorEngine,
+    aviatorRunner,
     kind,
     sms: smsSender,
     email: emailSender,
     smsLoginEnabled: allowSmsLogin,
+    firebase: firebaseVerifier,
   };
 }
 
@@ -235,6 +270,17 @@ async function start() {
     console.warn(
       '[EMAIL] aucun fournisseur configuré : /api/auth/request-email-code ' +
         'répondra 503 (configurez EMAIL_PROVIDER, par exemple brevo).',
+    );
+  }
+
+  if (built.firebase?.enabled) {
+    console.log(
+      `[FIREBASE] connexion e-mail + mot de passe active (projet ${built.firebase.projectId}).`,
+    );
+  } else {
+    console.log(
+      '[FIREBASE] désactivé : connexion par code e-mail OTP. ' +
+        'Renseignez FIREBASE_PROJECT_ID pour activer Firebase Authentication.',
     );
   }
 

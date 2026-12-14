@@ -13,6 +13,7 @@ create table if not exists users (
   email        text,
   display_name text not null,
   auth_token   text unique,
+  firebase_uid text,
   created_at   timestamptz not null default now()
 );
 
@@ -20,7 +21,13 @@ create table if not exists users (
 -- et l'e-mail devient l'identifiant de connexion principal.
 alter table users alter column phone drop not null;
 alter table users add column if not exists email text;
+alter table users add column if not exists firebase_uid text;
 create unique index if not exists users_email_unique on users (email);
+
+-- Un compte Firebase ne peut être relié qu'à un seul joueur WinnerLife.
+-- L'index est partiel : les comptes OTP/SMS existants gardent firebase_uid NULL.
+create unique index if not exists users_firebase_uid_unique
+  on users (firebase_uid) where firebase_uid is not null;
 
 create table if not exists wallets (
   user_id      text primary key references users(id) on delete cascade,
@@ -86,6 +93,50 @@ create table if not exists casino_bets (
 
 create index if not exists casino_bets_user_idx
   on casino_bets (user_id, created_at desc);
+
+-- Aviator : chaque manche publie l'empreinte de sa graine avant le vol et la
+-- graine elle-même après le crash. Les paris gardent la mise débitée, le
+-- multiplicateur d'encaissement et le gain crédité.
+create table if not exists aviator_rounds (
+  id                 text primary key,
+  seed               text not null,
+  seed_hash          text not null,
+  crash_cents        int not null check (crash_cents >= 100),
+  status             text not null default 'waiting', -- waiting | flying | crashed | interrupted
+  waiting_started_at timestamptz not null,
+  flight_started_at  timestamptz,
+  crashed_at         timestamptz,
+  created_at         timestamptz not null default now()
+);
+
+create index if not exists aviator_rounds_created_idx
+  on aviator_rounds (created_at desc);
+
+create table if not exists aviator_bets (
+  id                    text primary key,
+  round_id              text not null,
+  user_id               text not null references users(id) on delete cascade,
+  stake_gnf             bigint not null check (stake_gnf > 0),
+  auto_cashout_cents    int,
+  status                text not null default 'pending', -- pending | won | lost | refunded
+  cashout_cents         int,
+  payout_gnf            bigint not null default 0 check (payout_gnf >= 0),
+  net_gnf               bigint not null default 0,
+  balance_after_gnf     bigint not null default 0 check (balance_after_gnf >= 0),
+  transaction_id        text references transactions(id),
+  payout_transaction_id text references transactions(id),
+  idempotency_key       text not null,
+  created_at            timestamptz not null default now(),
+  settled_at            timestamptz,
+  constraint aviator_bets_idempotency unique (user_id, idempotency_key),
+  constraint aviator_bets_one_per_round unique (round_id, user_id)
+);
+
+create index if not exists aviator_bets_user_idx
+  on aviator_bets (user_id, created_at desc);
+
+create index if not exists aviator_bets_round_idx
+  on aviator_bets (round_id, status);
 
 create table if not exists tournaments (
   id              text primary key,

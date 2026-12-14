@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="theme-color" content="#08050f" />
+  <title>WinnerLife — Showroom 3D</title>
+  <link rel="stylesheet" href="./showroom.css" />
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div class="vignette"></div>
+  <div class="grid-fade"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-main">WINNERLIFE</span>
+      <span class="brand-sub">SHOWROOM 3D</span>
+    </div>
+    <div class="live-badge"><i></i> TEMPS RÉEL</div>
+  </header>
+
+  <div id="loader" class="loader">
+    <div class="loader-ring"></div>
+    <span>Assemblage du prototype…</span>
+  </div>
+
+  <aside id="info" class="info">
+    <div class="info-kicker" id="infoKicker">FORMULE 1</div>
+    <h1 id="infoName">Rossa</h1>
+    <p id="infoTeam">Écurie officielle WinnerLife</p>
+    <div class="info-specs">
+      <div><b>V6</b><small>MOTEUR</small></div>
+      <div><b>340</b><small>KM/H</small></div>
+      <div><b>5</b><small>TOURS MIN.</small></div>
+    </div>
+  </aside>
+
+  <div id="switcher" class="switcher" aria-label="Choisir le véhicule"></div>
+
+  <div class="discipline-switch" id="disciplineSwitch">
+    <button data-discipline="f1" class="active">F1</button>
+    <button data-discipline="moto">MOTOGP</button>
+  </div>
+
+  <div class="hint" id="hint">
+    <span class="dot"></span> Glissez pour tourner · pincez pour zoomer
+  </div>
+
+  <div class="corner-badge" id="cornerBadge">3D</div>
+
+  <script src="./vendor/three.min.js"></script>
+  <script src="./models.js"></script>
+  <script src="./showroom.js"></script>
+</body>
+</html>

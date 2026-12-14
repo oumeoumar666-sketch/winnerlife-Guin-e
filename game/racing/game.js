@@ -827,6 +827,9 @@
   }
 
   function createVehicle(entry) {
+    if (window.WLRacingModels && window.WLRacingModels.createVehicle) {
+      return window.WLRacingModels.createVehicle(entry);
+    }
     const model = new THREE.Group();
     const bodyMaterial = new THREE.MeshLambertMaterial({ color: new THREE.Color(entry.color) });
     const accentMaterial = new THREE.MeshBasicMaterial({ color: new THREE.Color(entry.accent) });

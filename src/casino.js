@@ -226,7 +226,7 @@ function playSlots(body, { drawSymbol = drawSlotSymbol } = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// Courses virtuelles : F1, Moto GP, Jockeys
+// Courses virtuelles : F1 et Moto GP
 // ---------------------------------------------------------------------------
 
 // Les cotes sont fixées pour que la somme des probabilités implicites reste
@@ -258,20 +258,6 @@ const RACING_EVENTS = Object.freeze({
       { id: 'moto_4', name: 'Hawa Soumah', team: 'Team Boké', number: 8, odds: 6.7, color: '#D81B60' },
       { id: 'moto_5', name: 'Alpha Yansané', team: 'Tonnerre de Labé', number: 33, odds: 7.7, color: '#6D4C41' },
       { id: 'moto_6', name: 'Néné Traoré', team: 'Éclair de Kankan', number: 12, odds: 9.7, color: '#7CB342' },
-    ],
-  },
-  jockeys: {
-    id: 'jockeys',
-    title: 'Prix des Grandes Écuries',
-    subtitle: 'Jockeys 3D',
-    icon: 'jockeys',
-    participants: [
-      { id: 'jockeys_1', name: 'Étoile de Guinée', team: 'Jockey Moussa Camara', number: 1, odds: 3.5, color: '#C62828' },
-      { id: 'jockeys_2', name: 'Fleuve Niger', team: 'Jockey Binta Diallo', number: 2, odds: 4.5, color: '#1565C0' },
-      { id: 'jockeys_3', name: 'Mont Nimba', team: 'Jockey Saliou Bah', number: 3, odds: 5.5, color: '#2E7D32' },
-      { id: 'jockeys_4', name: 'Baie de Sangaréya', team: 'Jockey Aminata Touré', number: 4, odds: 6.5, color: '#EF6C00' },
-      { id: 'jockeys_5', name: 'Sahel Doré', team: 'Jockey Ibrahima Condé', number: 5, odds: 7.5, color: '#6A1B9A' },
-      { id: 'jockeys_6', name: 'Nuit de Conakry', team: 'Jockey Fanta Kourouma', number: 6, odds: 9.5, color: '#00838F' },
     ],
   },
 });
