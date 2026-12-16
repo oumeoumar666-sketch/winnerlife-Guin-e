@@ -119,20 +119,38 @@
         <span><b>ENDURANCE</b> gère tes sprints</span>
         <span><b>FAUTES</b> cartons et coups francs</span>
       </div>
-      <div id="difficulty" class="difficulty" role="group" aria-label="Niveau de difficulté">
+      <div id="difficulty" class="difficulty solo-only" role="group" aria-label="Niveau de difficulté">
         <button type="button" class="diff-btn" data-diff="0">FACILE</button>
         <button type="button" class="diff-btn active" data-diff="1">NORMAL</button>
         <button type="button" class="diff-btn" data-diff="2">DIFFICILE</button>
       </div>
-      <div class="formation-label">FORMATION</div>
-      <div id="formation" class="formation" role="group" aria-label="Formation de l'équipe">
+      <div class="formation-label solo-only">FORMATION</div>
+      <div id="formation" class="formation solo-only" role="group" aria-label="Formation de l'équipe">
         <button type="button" class="form-btn active" data-formation="2-1-1" aria-pressed="true">2-1-1</button>
         <button type="button" class="form-btn" data-formation="1-2-1" aria-pressed="false">1-2-1</button>
         <button type="button" class="form-btn" data-formation="3-1" aria-pressed="false">3-1</button>
       </div>
-      <button id="btnStart" class="btn gold">COUP D'ENVOI</button>
-      <button id="btnPenalties" class="btn ghost hidden">Défi tirs au but</button>
-      <div id="finePrint" class="fine">3 minutes • 2 mi-temps • IA NORMAL</div>
+      <button id="btnStart" class="btn gold solo-only">COUP D'ENVOI</button>
+      <button id="btnPenalties" class="btn ghost hidden solo-only">Défi tirs au but</button>
+      <div id="finePrint" class="fine solo-only">3 minutes • 2 mi-temps • IA NORMAL</div>
+      <button id="btnOnlineMenu" class="btn ghost">MATCH AMICAL EN LIGNE</button>
+      <div id="onlinePanel" class="online-panel hidden">
+        <div class="online-title">MATCH AMICAL · 5 CONTRE 5</div>
+        <p>Crée un salon et partage le code à 6 chiffres avec ton ami.</p>
+        <button id="btnOnlineCreate" class="btn gold">CRÉER UN SALON</button>
+        <div class="online-divider"><span>OU REJOINDRE UN AMI</span></div>
+        <div class="online-join">
+          <input id="onlineCodeInput" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="CODE À 6 CHIFFRES" aria-label="Code du salon">
+          <button id="btnOnlineJoin" class="btn ghost">REJOINDRE</button>
+        </div>
+        <div id="onlineRoom" class="online-room hidden">
+          <span>CODE DU SALON</span>
+          <strong id="onlineRoomCode">------</strong>
+        </div>
+        <div id="onlineStatus" class="online-status" role="status">Match gratuit, sans mise.</div>
+        <button id="btnOnlineStart" class="btn gold hidden">LANCER LE MATCH</button>
+        <button id="btnOnlineBack" class="btn ghost">RETOUR</button>
+      </div>
     </div>
   </div>
 
@@ -166,6 +184,7 @@
     </div>
   </div>
 
+  <script src="/socket.io/socket.io.js"></script>
   <script src="./vendor/three.min.js"></script>
   <script src="./game.js"></script>
 </body>
