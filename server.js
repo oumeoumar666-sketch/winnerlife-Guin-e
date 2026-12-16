@@ -29,6 +29,7 @@ const {
 } = require('./src/racing');
 const { createRacingApi } = require('./src/racing_api');
 const { attachRacingRealtime } = require('./src/racing_realtime');
+const { attachFootballRealtime } = require('./src/football_realtime');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
@@ -179,7 +180,11 @@ async function buildServer(options = {}) {
       etag: true,
       maxAge: '5m',
       setHeaders: (res, filePath) => {
-        if (filePath.endsWith('index.html')) {
+        // Les fichiers du football en ligne évoluent souvent : on force la
+        // revalidation pour que la WebView charge immédiatement la nouvelle
+        // version (protocole autoritaire, règles, HUD…).
+        const normalized = filePath.replace(/\\/g, '/');
+        if (normalized.endsWith('index.html') || normalized.includes('/football/')) {
           res.setHeader('Cache-Control', 'no-cache');
         }
       },
@@ -214,11 +219,13 @@ async function buildServer(options = {}) {
   });
 
   const racingRealtime = attachRacingRealtime({ io, racing });
+  const footballRealtime = attachFootballRealtime({ io });
 
   server.on('close', () => {
     aviatorRunner.dispose();
     realtime.dispose();
     racingRealtime.dispose();
+    footballRealtime.dispose();
     racing.dispose();
     games.dispose();
   });
