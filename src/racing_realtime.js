@@ -15,6 +15,7 @@ const RACING_EVENTS = [
   'racing_finished',
   'racing_cancelled',
   'racing_event',
+  'racing_combat',
 ];
 
 function attachRacingRealtime({ io, racing }) {
@@ -96,6 +97,25 @@ function attachRacingRealtime({ io, racing }) {
         }
         racing.setInput(tournamentId, userId, payload);
         if (typeof ack === 'function') ack({ success: true });
+      } catch (error) {
+        fail(ack, error);
+      }
+    });
+
+    // Course à la mort : tir, dépôt de piège, soin ou bouclier. Le serveur
+    // reste seul juge de l’inventaire, de la cible et des dégâts.
+    socket.on('racing_action', (payload = {}, ack) => {
+      try {
+        const userId = requireUser();
+        const tournamentId = String(payload?.tournamentId ?? '');
+        if (!socket.data.racingRooms.has(tournamentId)) {
+          const error = new Error('Rejoignez la course avant de piloter.');
+          error.code = 'not_in_room';
+          error.httpStatus = 409;
+          throw error;
+        }
+        const result = racing.performAction(tournamentId, userId, payload.action);
+        if (typeof ack === 'function') ack({ success: true, ...result });
       } catch (error) {
         fail(ack, error);
       }

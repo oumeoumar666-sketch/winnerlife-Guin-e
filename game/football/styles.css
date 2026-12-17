@@ -314,53 +314,10 @@ body {
   pointer-events: auto;
 }
 
-.actions-minor {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding-bottom: 4px;
-}
-
 .actions-main {
   display: flex;
   align-items: flex-end;
-  gap: clamp(6px, 1vw, 12px);
-}
-
-.pill {
-  display: grid;
-  place-items: center;
-  width: clamp(64px, 8.6vw, 84px);
-  height: clamp(30px, 4.6vh, 38px);
-  padding: 0 4px;
-  border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(18, 13, 30, 0.82);
-  color: var(--cream);
-  font-family: inherit;
-  font-size: clamp(7px, 0.85vw, 9px);
-  font-weight: 900;
-  letter-spacing: 0.9px;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
-  pointer-events: auto;
-  touch-action: none;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.pill:active {
-  transform: scale(0.94);
-}
-
-.pill.tackle {
-  background: rgba(255, 112, 84, 0.16);
-  border-color: rgba(255, 138, 110, 0.48);
-  color: #ffd2c6;
-}
-
-.pill.switch {
-  background: rgba(156, 133, 255, 0.16);
-  border-color: rgba(156, 133, 255, 0.48);
-  color: #e0d7ff;
+  gap: clamp(8px, 1.2vw, 14px);
 }
 
 .round {
@@ -400,10 +357,14 @@ body {
   color: #b8ffe0;
 }
 
-.round.ghost {
-  width: clamp(52px, 7vw, 64px);
-  background: rgba(18, 13, 30, 0.7);
-  color: var(--muted);
+.round.cross {
+  background: rgba(156, 133, 255, 0.18);
+  border-color: rgba(156, 133, 255, 0.46);
+  color: #e0d7ff;
+}
+
+.round.cross:active {
+  box-shadow: 0 0 24px rgba(156, 133, 255, 0.6), inset 0 0 14px rgba(156, 133, 255, 0.3);
 }
 
 .round.shoot.charging {
@@ -1162,17 +1123,6 @@ p {
 
   .round.shoot {
     width: 68px;
-  }
-
-  .round.ghost {
-    width: 48px;
-    font-size: 7px;
-  }
-
-  .pill {
-    width: 58px;
-    font-size: 7px;
-    letter-spacing: 0.5px;
   }
 
   .power-wrap {

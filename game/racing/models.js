@@ -459,6 +459,61 @@
     return group;
   }
 
+  /**
+   * Blindage « course à la mort » : rambarde d’éperons, plaques latérales,
+   * cage de cockpit, barre de phares et épines arrière. Ajouté par-dessus la
+   * F1 classique uniquement en mode combat (la vitrine reste intacte).
+   */
+  function addArmor(group, options) {
+    const armorMat = material({ color: 0x3c3c46, metalness: 0.7, roughness: 0.55 });
+    const plateMat = material({ color: 0x26262e, metalness: 0.6, roughness: 0.66 });
+    const spikeMat = material({ color: 0xb9bec7, metalness: 0.9, roughness: 0.3 });
+    const lampMat = material({
+      color: 0xfff2c4,
+      emissive: 0xffe9a8,
+      emissiveIntensity: 0.9,
+      roughness: 0.3,
+    });
+    const accentMat = material({
+      color: options.accent || '#F6DF9B',
+      metalness: 0.5,
+      roughness: 0.4,
+    });
+
+    // Rambarde avant et quatre pointes d’éperon.
+    group.add(box(1.5, 0.14, 0.16, armorMat, 0, 0.3, 1.98));
+    group.add(box(1.3, 0.1, 0.12, plateMat, 0, 0.52, 1.94));
+    for (const x of [-0.55, -0.19, 0.19, 0.55]) {
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.42, 7), spikeMat);
+      spike.rotation.x = Math.PI / 2;
+      spike.position.set(x, 0.3, 2.26);
+      group.add(spike);
+    }
+
+    // Plaques latérales le long du monocoque.
+    for (const side of [-1, 1]) {
+      group.add(box(0.07, 0.32, 1.7, armorMat, side * 0.56, 0.4, -0.15));
+      group.add(box(0.05, 0.1, 0.5, accentMat, side * 0.58, 0.54, -0.6));
+      group.add(box(0.06, 0.26, 0.5, plateMat, side * 0.48, 0.4, 0.74));
+    }
+
+    // Cage de cockpit au-dessus du halo.
+    group.add(box(0.46, 0.06, 0.62, armorMat, 0, 0.82, 0.14));
+    for (const side of [-1, 1]) {
+      group.add(box(0.05, 0.26, 0.05, armorMat, side * 0.2, 0.7, 0.44));
+      group.add(box(0.05, 0.26, 0.05, armorMat, side * 0.2, 0.7, -0.16));
+    }
+
+    // Barre de phares et épines arrière.
+    group.add(box(0.56, 0.09, 0.1, lampMat, 0, 0.5, 1.6));
+    for (const x of [-0.4, 0, 0.4]) {
+      const thorn = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.34, 6), spikeMat);
+      thorn.rotation.x = -Math.PI / 2;
+      thorn.position.set(x, 0.52, -1.64);
+      group.add(thorn);
+    }
+  }
+
   function createVehicle(entry) {
     const options = {
       color: entry.color,
@@ -466,7 +521,10 @@
       number: entry.number ?? entry.slot ?? 7,
       name: entry.name || 'WINNERLIFE',
     };
-    return entry.type === 'moto' ? createMoto(options) : createF1(options);
+    if (entry.type === 'moto') return createMoto(options);
+    const group = createF1(options);
+    if (entry.armored) addArmor(group, options);
+    return group;
   }
 
   window.WLRacingModels = { createVehicle, createF1, createMoto, labelTexture };

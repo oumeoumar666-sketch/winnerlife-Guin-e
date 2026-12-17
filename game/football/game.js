@@ -159,6 +159,7 @@
   ];
 
   const SKIN = [0x8d5524, 0xc68642, 0xe0ac69, 0xf1c27d, 0x5c3a21];
+  const HAIR = [0x17121f, 0x2b1b12, 0x3a2a1a, 0x111111, 0x4a3728, 0x6b4a2a];
 
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -200,10 +201,16 @@
     scorerPlayer: null,
     // Intensité des supporters (0 = calme, 1 = ferveur), lissée chaque frame.
     crowd: 0.35,
+    // Supporters des tribunes et horloge d'animation de la foule.
+    crowdFans: [],
+    crowdClock: 0,
     paused: false,
     difficulty: 1,
     muted: false,
     switchLock: 0,
+    // Touche B maintenue sans ballon : le joueur reste en « contenir »,
+    // placé entre le ballon et son but, jusqu'au relâchement.
+    containPlayer: null,
     formation: '2-1-1',
     subs: [0, 0],
     bench: [[], []],
@@ -321,6 +328,9 @@
     stickRadius: 1,
     shootPointerId: null,
     passPointerId: null,
+    // Horodatage de l'appui sur B sans ballon : court = pressing, maintien =
+    // mode « contenir ».
+    actionBAt: 0,
   };
 
   const keys = Object.create(null);
@@ -448,8 +458,12 @@
     withTeamControl(team, () => {
       if (action === 'shoot') userShoot(payload?.charge);
       else if (action === 'pass') userPass(payload?.charge);
+      else if (action === 'cross') userCross();
       else if (action === 'tackle') userTackle();
       else if (action === 'switch') userSwitch();
+      else if (action === 'press') userPress();
+      else if (action === 'contain') beginContain();
+      else if (action === 'uncontain') endContain();
       else if (action === 'pause') togglePause();
       else if (action === 'sub') userSubstitute(Number(payload?.index), team);
     });
@@ -847,10 +861,14 @@
 
   // Contrôle effectif du joueur local : joystick tactile, ou clavier physique
   // (WASD / flèches) si le joystick est au repos, avec Maj pour sprinter.
+  // Sur le joystick, le sprint s'enclenche quand l'utilisateur enfonce la
+  // manette presque à fond VERS L'AVANT du joueur (haut de l'écran).
   function localControl() {
     let forward = input.x;
     let strafe = input.z;
     let sprint = input.sprint === true;
+    const stickMagnitude = Math.hypot(forward, strafe);
+    if (stickMagnitude >= 0.85 && forward >= 0.58) sprint = true;
     if (Math.abs(forward) < 0.02 && Math.abs(strafe) < 0.02) {
       const up = keys.KeyW || keys.ArrowUp;
       const down = keys.KeyS || keys.ArrowDown;
@@ -1391,6 +1409,7 @@
     input.sprint = false;
     resetStick();
     cancelCharge();
+    resetUserModes();
   }
 
   function updatePauseInfo() {
@@ -1653,6 +1672,9 @@
       lungeChance: 0,
       aiTimer: randomRange(0.2, 1.2),
       bumpCooldown: 0,
+      // Modes de la touche B : élan de pressing, et garde « contenir ».
+      pressBoost: 0,
+      contain: false,
     };
   }
 
@@ -1759,6 +1781,16 @@
     grass.rotation.x = -Math.PI / 2;
     group.add(grass);
 
+    // Bordure : pelouse plus sombre autour du terrain de jeu, qui sépare
+    // la pelouse des gradins.
+    const apron = new THREE.Mesh(
+      new THREE.PlaneGeometry(PITCH.halfLength * 2 + 9, PITCH.halfWidth * 2 + 9),
+      new THREE.MeshLambertMaterial({ color: 0x17512c }),
+    );
+    apron.rotation.x = -Math.PI / 2;
+    apron.position.y = -0.012;
+    group.add(apron);
+
     const stripeMaterial = new THREE.MeshLambertMaterial({ color: 0x257a43 });
     const stripes = 10;
     const width = (PITCH.halfLength * 2) / stripes;
@@ -1815,6 +1847,24 @@
       line(boxDepth, 0.14, goalX - side * boxDepth * 0.5, boxHalfWidth);
     });
 
+    // Arc de la surface de réparation, autour du point de penalty.
+    [-1, 1].forEach((side) => {
+      const arc = new THREE.Mesh(
+        new THREE.RingGeometry(
+          2.5,
+          2.64,
+          32,
+          1,
+          side > 0 ? Math.PI / 2 : -Math.PI / 2,
+          Math.PI,
+        ),
+        lineMaterial,
+      );
+      arc.rotation.x = -Math.PI / 2;
+      arc.position.set(side * (PITCH.halfLength - 4), 0.02, 0);
+      group.add(arc);
+    });
+
     // Goals
     const postMaterial = new THREE.MeshLambertMaterial({ color: 0xf7fbff });
     const netMaterial = new THREE.MeshBasicMaterial({
@@ -1844,13 +1894,52 @@
       bar.position.set(0, PITCH.goalHeight, 0);
       goal.add(bar);
 
+      const backWidth = PITCH.goalHalfWidth * 2;
       const back = new THREE.Mesh(
-        new THREE.PlaneGeometry(PITCH.goalDepth, PITCH.goalHeight),
+        new THREE.PlaneGeometry(backWidth, PITCH.goalHeight),
         netMaterial,
       );
       back.rotation.y = Math.PI / 2;
       back.position.set(side * PITCH.goalDepth, PITCH.goalHeight / 2, 0);
       goal.add(back);
+
+      // Mailles du filet : bandes verticales et horizontales posées sur le
+      // filet, pour un vrai filet plutôt qu'une vitre translucide.
+      const strandMaterial = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.4,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const verticals = 6;
+      for (let i = 1; i < verticals; i += 1) {
+        const strip = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.04, PITCH.goalHeight),
+          strandMaterial,
+        );
+        strip.rotation.y = Math.PI / 2;
+        strip.position.set(
+          side * PITCH.goalDepth,
+          PITCH.goalHeight / 2,
+          -PITCH.goalHalfWidth + (backWidth * i) / verticals,
+        );
+        goal.add(strip);
+      }
+      const horizontals = 4;
+      for (let i = 1; i < horizontals; i += 1) {
+        const strip = new THREE.Mesh(
+          new THREE.PlaneGeometry(backWidth, 0.04),
+          strandMaterial,
+        );
+        strip.rotation.y = Math.PI / 2;
+        strip.position.set(
+          side * PITCH.goalDepth,
+          (PITCH.goalHeight * i) / horizontals,
+          0,
+        );
+        goal.add(strip);
+      }
 
       const top = new THREE.Mesh(
         new THREE.PlaneGeometry(PITCH.goalDepth, PITCH.goalHalfWidth * 2),
@@ -1877,31 +1966,181 @@
     S.pitchGroup = group;
   }
 
+  // Couleurs des sections de sièges et des maillots du public.
+  const CROWD_COLORS = [
+    0xe63946, 0xf4a300, 0x2a9d8f, 0x4361ee, 0xf72585,
+    0x80ed99, 0xffdd00, 0xf2f2f7, 0x9d4edd, 0xff7b00,
+  ];
+  const SKIN_COLORS = [0xf1c27d, 0xe0ac69, 0xc68642, 0x8d5524, 0xffdbac];
+
+  // Géométries et matériaux partagés par toute la foule : un seul couple
+  // d'objets pour les ~150 supporters, mémoire et shaders réduits.
+  const crowdAssets = { body: null, head: null, skins: null, shirts: null };
+
   function buildStadium() {
     const group = new THREE.Group();
-    const standMaterial = new THREE.MeshLambertMaterial({ color: 0x171126 });
-    const seatMaterial = new THREE.MeshLambertMaterial({ color: 0x2a1d42 });
+    const concrete = new THREE.MeshLambertMaterial({ color: 0x241c33 });
+    const roofMaterial = new THREE.MeshLambertMaterial({ color: 0x120e1e });
+    const seatMaterials = CROWD_COLORS.map(
+      (color) => new THREE.MeshLambertMaterial({ color: color }),
+    );
+    const skinMaterials = SKIN_COLORS.map(
+      (color) => new THREE.MeshLambertMaterial({ color: color }),
+    );
+
+    if (!crowdAssets.body) {
+      crowdAssets.body = new THREE.BoxGeometry(0.34, 0.62, 0.3);
+      crowdAssets.head = new THREE.SphereGeometry(0.16, 6, 5);
+      crowdAssets.skins = skinMaterials;
+      crowdAssets.shirts = seatMaterials;
+    }
+
+    // Supporters animés : { mesh, baseY, phase, speed }.
+    S.crowdFans = [];
 
     const rows = 5;
-    [
-      { x: 0, z: -(PITCH.halfWidth + 5), w: PITCH.halfLength * 2 + 12, d: 5 },
-      { x: 0, z: PITCH.halfWidth + 5, w: PITCH.halfLength * 2 + 12, d: 5 },
-      { x: -(PITCH.halfLength + 6), z: 0, w: 5, d: PITCH.halfWidth * 2 + 8 },
-      { x: PITCH.halfLength + 6, z: 0, w: 5, d: PITCH.halfWidth * 2 + 8 },
-    ].forEach((block, index) => {
+    const blocks = [
+      { x: 0, z: -(PITCH.halfWidth + 5), w: PITCH.halfLength * 2 + 12, d: 5, axis: 'x', dir: -1 },
+      { x: 0, z: PITCH.halfWidth + 5, w: PITCH.halfLength * 2 + 12, d: 5, axis: 'x', dir: 1 },
+      { x: -(PITCH.halfLength + 6), z: 0, w: 5, d: PITCH.halfWidth * 2 + 8, axis: 'z', dir: -1 },
+      { x: PITCH.halfLength + 6, z: 0, w: 5, d: PITCH.halfWidth * 2 + 8, axis: 'z', dir: 1 },
+    ];
+
+    blocks.forEach((block, blockIndex) => {
+      const alongX = block.axis === 'x';
+      const span = alongX ? block.w : block.d;
+      // Sections de sièges d'environ 12 m, peintes en couleurs vives comme
+      // dans un vrai stade (bloc or, bloc rouge, bloc bleu…).
+      const sections = Math.max(3, Math.round(span / 12));
+      const sectionSpan = span / sections;
+      const stepGeometry = new THREE.BoxGeometry(block.w, 1, block.d);
+
       for (let row = 0; row < rows; row += 1) {
         const height = 1.2 + row * 0.9;
-        const step = new THREE.Mesh(
-          new THREE.BoxGeometry(block.w, height, block.d),
-          row % 2 === 0 ? standMaterial : seatMaterial,
-        );
         const offset = 1.2 + row * 0.8;
-        if (index === 0) step.position.set(block.x, height / 2, block.z - offset);
-        if (index === 1) step.position.set(block.x, height / 2, block.z + offset);
-        if (index === 2) step.position.set(block.x - offset, height / 2, block.z);
-        if (index === 3) step.position.set(block.x + offset, height / 2, block.z);
+        const centerX = block.x + (alongX ? 0 : block.dir * offset);
+        const centerZ = block.z + (alongX ? block.dir * offset : 0);
+
+        // Marche en béton.
+        const step = new THREE.Mesh(stepGeometry, concrete);
+        step.scale.y = height;
+        step.position.set(centerX, height / 2, centerZ);
         group.add(step);
+
+        // Bande de sièges colorés sur l'arête de la marche.
+        for (let s = 0; s < sections; s += 1) {
+          const seat = new THREE.Mesh(
+            new THREE.BoxGeometry(
+              alongX ? sectionSpan * 0.94 : block.d * 0.86,
+              0.4,
+              alongX ? block.d * 0.86 : sectionSpan * 0.94,
+            ),
+            seatMaterials[(s + blockIndex * 3 + row) % seatMaterials.length],
+          );
+          const along = -span / 2 + sectionSpan * (s + 0.5);
+          seat.position.set(
+            centerX + (alongX ? along : 0),
+            height + 0.2,
+            centerZ + (alongX ? 0 : along),
+          );
+          group.add(seat);
+        }
+
+        // Supporters sur les deux premières rangées (les plus visibles).
+        if (row < 2) {
+          const count = Math.max(3, Math.floor(span / 2.2));
+          for (let i = 0; i < count; i += 1) {
+            const fan = new THREE.Group();
+            const shirtIndex = (i + row * 4 + blockIndex * 3) % seatMaterials.length;
+            const body = new THREE.Mesh(crowdAssets.body, seatMaterials[shirtIndex]);
+            body.position.y = 0.31;
+            const head = new THREE.Mesh(
+              crowdAssets.head,
+              skinMaterials[(i * 3 + blockIndex) % skinMaterials.length],
+            );
+            head.position.y = 0.78;
+            fan.add(body);
+            fan.add(head);
+            const along = -span / 2 + (span / count) * (i + 0.5);
+            const baseY = height + 0.4;
+            fan.position.set(
+              centerX + (alongX ? along : 0) + (i % 2 ? 0.24 : -0.24) * (alongX ? 0 : 1),
+              baseY,
+              centerZ + (alongX ? (i % 2 ? 0.24 : -0.24) : along),
+            );
+            group.add(fan);
+            S.crowdFans.push({
+              mesh: fan,
+              baseY: baseY,
+              phase: (i * 1.7 + blockIndex * 2.3 + row) % (Math.PI * 2),
+              speed: 1.6 + ((i * 7 + row * 13) % 10) * 0.14,
+            });
+          }
+        }
       }
+
+      // Toit au-dessus des gradins, porté par le haut du dernier gradin.
+      const roofOffset = 1.2 + (rows - 1) * 0.8;
+      const roof = new THREE.Mesh(
+        new THREE.BoxGeometry(alongX ? block.w + 3 : block.d + 3, 0.5, alongX ? block.d + 4 : block.w + 4),
+        roofMaterial,
+      );
+      roof.position.set(
+        block.x + (alongX ? 0 : block.dir * (roofOffset + 1.6)),
+        1.2 + (rows - 1) * 0.9 + 2.6,
+        block.z + (alongX ? block.dir * (roofOffset + 1.6) : 0),
+      );
+      group.add(roof);
+    });
+
+    // Pancartes de publicité tout autour du terrain.
+    const adColors = [0xf2f2f7, 0xf4a300, 0xe63946, 0x2a9d8f, 0x4361ee];
+    const adMaterial = (index) =>
+      new THREE.MeshBasicMaterial({ color: adColors[index % adColors.length] });
+    const adRuns = [
+      { x: 0, z: -(PITCH.halfWidth + 1.6), w: PITCH.halfLength * 2, d: 0.3, axis: 'x' },
+      { x: 0, z: PITCH.halfWidth + 1.6, w: PITCH.halfLength * 2, d: 0.3, axis: 'x' },
+      { x: -(PITCH.halfLength + 1.6), z: 0, w: 0.3, d: PITCH.halfWidth * 2, axis: 'z' },
+      { x: PITCH.halfLength + 1.6, z: 0, w: 0.3, d: PITCH.halfWidth * 2, axis: 'z' },
+    ];
+    adRuns.forEach((run, runIndex) => {
+      const span = run.axis === 'x' ? run.w : run.d;
+      const count = Math.max(4, Math.round(span / 7));
+      const cell = span / count;
+      for (let i = 0; i < count; i += 1) {
+        const board = new THREE.Mesh(
+          new THREE.BoxGeometry(run.axis === 'x' ? cell * 0.96 : 0.3, 0.62, run.axis === 'x' ? 0.3 : cell * 0.96),
+          adMaterial(i + runIndex * 2),
+        );
+        const along = -span / 2 + cell * (i + 0.5);
+        board.position.set(
+          run.x + (run.axis === 'x' ? along : 0),
+          0.34,
+          run.z + (run.axis === 'x' ? 0 : along),
+        );
+        group.add(board);
+      }
+    });
+
+    // Drapeaux de coin.
+    const flagPole = new THREE.CylinderGeometry(0.05, 0.05, 1.5, 5);
+    const flagPoleMaterial = new THREE.MeshLambertMaterial({ color: 0xf7fbff });
+    const flagColors = [0xf4a300, 0xe63946, 0x4361ee, 0x80ed99];
+    [
+      [-PITCH.halfLength, -PITCH.halfWidth],
+      [PITCH.halfLength, -PITCH.halfWidth],
+      [-PITCH.halfLength, PITCH.halfWidth],
+      [PITCH.halfLength, PITCH.halfWidth],
+    ].forEach(([x, z], index) => {
+      const pole = new THREE.Mesh(flagPole, flagPoleMaterial);
+      pole.position.set(x, 0.75, z);
+      group.add(pole);
+      const flag = new THREE.Mesh(
+        new THREE.BoxGeometry(0.5, 0.34, 0.04),
+        new THREE.MeshLambertMaterial({ color: flagColors[index % flagColors.length] }),
+      );
+      flag.position.set(x + (x > 0 ? -0.27 : 0.27), 1.32, z);
+      group.add(flag);
     });
 
     const lightMaterial = new THREE.MeshBasicMaterial({ color: 0xfff2c9 });
@@ -1927,6 +2166,19 @@
     S.scene.add(group);
   }
 
+  // Ferveur du public : les supporters sautent en rythme selon S.crowd.
+  function updateCrowdVisual(dt) {
+    const fans = S.crowdFans;
+    if (!fans || !fans.length) return;
+    S.crowdClock = (S.crowdClock || 0) + dt;
+    const level = clamp(S.crowd || 0, 0, 1);
+    for (let i = 0; i < fans.length; i += 1) {
+      const fan = fans[i];
+      const wave = Math.sin(S.crowdClock * fan.speed + fan.phase);
+      fan.mesh.position.y = fan.baseY + Math.max(0, wave) * (0.03 + level * 0.26);
+    }
+  }
+
   function addFakeShadow(group, radius, opacity) {
     const shadow = new THREE.Mesh(
       new THREE.CircleGeometry(radius, 18),
@@ -1946,68 +2198,135 @@
   function buildPlayerMesh(player) {
     const team = TEAMS[player.team];
     const group = new THREE.Group();
-    const skinColor = player.isKeeper ? team.keeper : team.shirt;
+    const shirtColor = player.isKeeper ? team.keeper : team.shirt;
+    const shortColor = player.isKeeper ? 0x241a33 : team.shorts;
+    const skinColor = SKIN[(player.index + player.team * 2) % SKIN.length];
 
     const shadow = addFakeShadow(group, 0.62, 0.34);
 
-    const legsMaterial = new THREE.MeshLambertMaterial({ color: player.isKeeper ? 0x20202a : 0x1c1727 });
-    const legGeometry = new THREE.CylinderGeometry(0.11, 0.095, 0.5, 6);
-
-    const legPivots = [];
-    [-1, 1].forEach((side) => {
-      const pivot = new THREE.Group();
-      pivot.position.set(side * 0.16, 0.48, 0);
-      const leg = new THREE.Mesh(legGeometry, legsMaterial);
-      leg.position.y = -0.23;
-      pivot.add(leg);
-      group.add(pivot);
-      legPivots.push(pivot);
+    const shirtMaterial = new THREE.MeshLambertMaterial({ color: shirtColor });
+    const shortMaterial = new THREE.MeshLambertMaterial({ color: shortColor });
+    const trimMaterial = new THREE.MeshLambertMaterial({ color: team.trim });
+    const skinMaterial = new THREE.MeshLambertMaterial({ color: skinColor });
+    const bootMaterial = new THREE.MeshLambertMaterial({ color: 0x14141a });
+    const hairMaterial = new THREE.MeshLambertMaterial({
+      color: HAIR[(player.index + player.team * 3) % HAIR.length],
     });
+
+    // Jambes : cuisse (pivoted à la hanche) + genou (pivoted) avec mollet
+    // et chaussure. Deux pivots par jambe pour une course naturelle.
+    const legPivots = [];
+    const kneePivots = [];
+    [-1, 1].forEach((side) => {
+      const hip = new THREE.Group();
+      hip.position.set(side * 0.14, 0.62, 0);
+      const thigh = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.115, 0.1, 0.32, 6),
+        shortMaterial,
+      );
+      thigh.position.y = -0.16;
+      hip.add(thigh);
+
+      const knee = new THREE.Group();
+      knee.position.y = -0.32;
+      const calf = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.095, 0.072, 0.3, 6),
+        shirtMaterial,
+      );
+      calf.position.y = -0.14;
+      knee.add(calf);
+      const boot = new THREE.Mesh(
+        new THREE.BoxGeometry(0.15, 0.09, 0.27),
+        bootMaterial,
+      );
+      boot.position.set(0, -0.31, 0.05);
+      knee.add(boot);
+      hip.add(knee);
+
+      group.add(hip);
+      legPivots.push(hip);
+      kneePivots.push(knee);
+    });
+
+    // Hanches (short) et torse (maillot).
+    const hips = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.26, 0.26, 8),
+      shortMaterial,
+    );
+    hips.position.y = 0.66;
+    group.add(hips);
 
     const torso = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.27, 0.34, 0.68, 8),
-      new THREE.MeshLambertMaterial({ color: skinColor }),
+      new THREE.CylinderGeometry(0.23, 0.27, 0.52, 8),
+      shirtMaterial,
     );
-    torso.position.y = 0.82;
+    torso.position.y = 1.0;
     group.add(torso);
 
-    const shoulders = new THREE.Mesh(
-      new THREE.SphereGeometry(0.29, 8, 6),
-      new THREE.MeshLambertMaterial({ color: skinColor }),
+    const collar = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.16, 0.19, 0.09, 8),
+      trimMaterial,
     );
-    shoulders.position.y = 1.12;
-    shoulders.scale.y = 0.62;
-    group.add(shoulders);
+    collar.position.y = 1.3;
+    group.add(collar);
 
-    const sleeveMaterial = new THREE.MeshLambertMaterial({ color: team.trim });
+    // Bras : épaule (pivote) + coude (pivote), manche du maillot, avant-bras
+    // à la peau.
     const armPivots = [];
+    const forearmPivots = [];
     [-1, 1].forEach((side) => {
-      const pivot = new THREE.Group();
-      pivot.position.set(side * 0.32, 1.1, 0);
-      const arm = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.075, 0.065, 0.52, 6),
-        sleeveMaterial,
+      const shoulder = new THREE.Group();
+      shoulder.position.set(side * 0.26, 1.2, 0);
+      const sleeve = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.077, 0.066, 0.2, 6),
+        shirtMaterial,
       );
-      arm.position.y = -0.24;
-      arm.rotation.z = side * 0.16;
-      pivot.add(arm);
-      group.add(pivot);
-      armPivots.push(pivot);
+      sleeve.position.y = -0.1;
+      shoulder.add(sleeve);
+
+      const elbow = new THREE.Group();
+      elbow.position.y = -0.2;
+      const forearm = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.058, 0.05, 0.27, 6),
+        skinMaterial,
+      );
+      forearm.position.y = -0.135;
+      elbow.add(forearm);
+      shoulder.add(elbow);
+
+      shoulder.rotation.z = side * 0.15;
+      group.add(shoulder);
+      armPivots.push(shoulder);
+      forearmPivots.push(elbow);
     });
 
+    // Tête mobile : crâne, cheveux et yeux tournés vers l'avant (+z).
+    const headPivot = new THREE.Group();
+    headPivot.position.y = 1.34;
     const head = new THREE.Mesh(
-      new THREE.SphereGeometry(0.21, 10, 8),
-      new THREE.MeshLambertMaterial({ color: SKIN[(player.index + player.team * 2) % SKIN.length] }),
+      new THREE.SphereGeometry(0.19, 10, 8),
+      skinMaterial,
     );
-    head.position.y = 1.44;
-    group.add(head);
+    head.position.y = 0.17;
+    headPivot.add(head);
 
     const hair = new THREE.Mesh(
-      new THREE.SphereGeometry(0.215, 10, 6, 0, Math.PI * 2, 0, Math.PI * 0.52),
-      new THREE.MeshLambertMaterial({ color: 0x17121f }),
+      new THREE.SphereGeometry(0.196, 10, 6, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      hairMaterial,
     );
-    hair.position.y = 1.45;
-    group.add(hair);
+    hair.position.y = 0.18;
+    headPivot.add(hair);
+
+    const eyeMaterial = new THREE.MeshLambertMaterial({ color: 0x141018 });
+    [-0.068, 0.068].forEach((x) => {
+      const eye = new THREE.Mesh(
+        new THREE.SphereGeometry(0.033, 6, 5),
+        eyeMaterial,
+      );
+      eye.position.set(x, 0.18, 0.158);
+      headPivot.add(eye);
+    });
+    group.add(headPivot);
 
     // Direction marker: a small chest chevron facing +z.
     const marker = new THREE.Mesh(
@@ -2022,7 +2341,10 @@
     player.shadow = shadow;
     player.anim = {
       legs: legPivots,
+      knees: kneePivots,
       arms: armPivots,
+      forearms: forearmPivots,
+      head: headPivot,
       torso,
       phase: Math.random() * Math.PI * 2,
       kick: 0,
@@ -2275,6 +2597,7 @@
     S.setpiece = null;
     S.setpieceTimer = 0;
     S.switchLock = 0;
+    resetUserModes();
     S.remoteSwitchLock = 0;
     S.remoteControlled = null;
     S.online.receivedSnapshot = false;
@@ -3994,7 +4317,193 @@
     haptic('light');
   }
 
-  function moveControlledPlayer(player, control, team, dt, skipKeys) {
+  // ------------------------------------------------------------ Touches A/B/C
+  // A : tir si je possède le ballon (maintien pour charger), sinon tacle.
+  // Retourne true si la charge de tir a démarré.
+  function actionA() {
+    if (S.state !== 'play' || S.paused) return false;
+    if (S.ball.owner === S.controlled && startCharge('shoot')) return true;
+    userTackle();
+    return false;
+  }
+
+  // B : passe si je possède le ballon (maintien = en profondeur) ; sinon
+  // appui court = pressing, maintien = contenir.
+  function actionB() {
+    if (S.state !== 'play' || S.paused) return false;
+    if (S.ball.owner === S.controlled && startCharge('pass')) return true;
+    input.actionBAt = Date.now();
+    beginContain();
+    return false;
+  }
+
+  function releaseActionB() {
+    const pressedAt = input.actionBAt;
+    input.actionBAt = 0;
+    releaseCharge('pass');
+    if (!pressedAt) return;
+    const held = Date.now() - pressedAt;
+    const playable = S.state === 'play' && !S.paused;
+    endContain();
+    if (playable && held < 280 && S.ball.owner !== S.controlled) userPress();
+  }
+
+  // C : centre si je possède le ballon, sinon changement de joueur.
+  function actionC() {
+    if (S.state !== 'play' || S.paused) return;
+    if (S.ball.owner === S.controlled) userCross();
+    else userSwitch();
+  }
+
+  // Centre aérien vers le coéquipier le plus avancé, sinon vers l'espace
+  // devant : trajectoire haute (levée 8,6) que le gardien doit intercepter.
+  function userCross() {
+    if (S.state !== 'play' || S.paused) return;
+    if (isOnlineClient() && S.online.matchStarted) {
+      sendOnlineInput('cross');
+      return;
+    }
+    const player = S.controlled;
+    if (!player || S.ball.owner !== player) {
+      showToast('RÉCUPÈRE LE BALLON', 900);
+      return;
+    }
+    if (S.charge.active && S.online.remoteAction !== 1) cancelCharge();
+    const direction = attackDir(player.team);
+    let mate = null;
+    let bestScore = -Infinity;
+    S.players.forEach((other) => {
+      if (other === player || other.team !== player.team || other.isKeeper) {
+        return;
+      }
+      const dx = other.x - player.x;
+      const dz = other.z - player.z;
+      const gap = Math.hypot(dx, dz);
+      if (gap < 1.6 || gap > 22) return;
+      const forward = dx * direction;
+      if (forward < -1) return;
+      const score = forward * 1.35 - Math.abs(dz) * 0.4 - gap * 0.12;
+      if (score > bestScore) {
+        bestScore = score;
+        mate = other;
+      }
+    });
+    const targetX = mate
+      ? mate.x
+      : clamp(
+          player.x + direction * 12,
+          -PITCH.halfLength + 1.2,
+          PITCH.halfLength - 1.2,
+        );
+    const targetZ = mate
+      ? mate.z
+      : clamp(player.z * 0.5, -PITCH.halfWidth + 1.2, PITCH.halfWidth - 1.2);
+    const dx = targetX - player.x;
+    const dz = targetZ - player.z;
+    const gap = Math.hypot(dx, dz) || 1;
+    const staminaKick = 0.88 + 0.12 * player.stamina;
+    const speed = clamp(10.5 + gap * 0.42, 11, 19) * staminaKick;
+    kickBall(player, dx, dz, speed, 8.6, 'cross');
+    showToast('CENTRE', 700);
+    Sound.pass();
+  }
+
+  // Élan de pressing : le joueur court vers le ballon une fraction de
+  // seconde sans attendre de direction du joystick.
+  function userPress() {
+    if (S.state !== 'play' || S.paused) return;
+    const player = S.controlled;
+    if (!player || player.isKeeper || S.ball.owner === player) return;
+    if (player.lungeTimer > 0) return;
+    player.pressBoost = 0.9;
+    showToast('PRESSING', 550);
+    Sound.ui();
+    haptic('light');
+  }
+
+  // Retourne true si l'élan de pressing a été appliqué ce pas.
+  function applyPressBoost(player, dt) {
+    if (!player || player.pressBoost <= 0) return false;
+    player.pressBoost = Math.max(0, player.pressBoost - dt);
+    const ball = S.ball;
+    const dx = ball.x - player.x;
+    const dz = ball.z - player.z;
+    const gap = Math.hypot(dx, dz);
+    if (gap <= 0.85) return false;
+    const perspective = player.team === 0 ? S.side : -S.side;
+    moveControlledPlayer(
+      player,
+      {
+        x: (dx / gap) * perspective,
+        z: (dz / gap) * perspective,
+        sprint: true,
+      },
+      player.team,
+      dt,
+      true,
+      1.04,
+    );
+    return true;
+  }
+
+  // Mode « contenir » : le joueur se place sur la ligne but → ballon, à
+  // 2,6 m du ballon, en regardant le porteur, à allure contrôlée.
+  function beginContain() {
+    if (S.state !== 'play' || S.paused) return;
+    const player = S.controlled;
+    if (!player || player.isKeeper || S.ball.owner === player) return;
+    if (player.contain) return;
+    player.contain = true;
+    S.containPlayer = player;
+  }
+
+  function endContain() {
+    const player = S.containPlayer;
+    S.containPlayer = null;
+    if (player) player.contain = false;
+  }
+
+  function containControl(player) {
+    const ball = S.ball;
+    const lineX = ball.x - ownGoalX(player.team);
+    const lineZ = ball.z;
+    const lineLength = Math.hypot(lineX, lineZ) || 1;
+    const hold = Math.min(2.6, lineLength * 0.55);
+    const targetX = ball.x - (lineX / lineLength) * hold;
+    const targetZ = ball.z - (lineZ / lineLength) * hold;
+    const mx = targetX - player.x;
+    const mz = targetZ - player.z;
+    const gap = Math.hypot(mx, mz);
+    const perspective = player.team === 0 ? S.side : -S.side;
+    if (gap < 0.2) {
+      // En place : on regarde le ballon et on ajuste très lentement.
+      const toBallX = ball.x - player.x;
+      const toBallZ = ball.z - player.z;
+      const toBall = Math.hypot(toBallX, toBallZ) || 1;
+      return {
+        x: (toBallX / toBall) * 0.22 * perspective,
+        z: (toBallZ / toBall) * 0.22 * perspective,
+        sprint: false,
+      };
+    }
+    return {
+      x: (mx / gap) * perspective,
+      z: (mz / gap) * perspective,
+      sprint: gap > 7,
+    };
+  }
+
+  // Modes d'action réinitialisés à chaque pause et à chaque coup de sifflet.
+  function resetUserModes() {
+    endContain();
+    input.actionBAt = 0;
+    S.players.forEach((player) => {
+      player.contain = false;
+      player.pressBoost = 0;
+    });
+  }
+
+  function moveControlledPlayer(player, control, team, dt, skipKeys, pace) {
     if (!player) return;
     let forward = control.x;
     let strafe = control.z;
@@ -4029,7 +4538,8 @@
     const wantsSprint = sprinting && player.stamina > STAMINA.minSprint;
     const fatigue =
       STAMINA.speedFloor + (1 - STAMINA.speedFloor) * player.stamina;
-    const speed = player.speed * (wantsSprint ? 1.38 : 1) * fatigue;
+    const speed =
+      player.speed * (wantsSprint ? 1.38 : 1) * fatigue * (pace || 1);
     const perspective = team === 0 ? S.side : -S.side;
     const dirX = forward * perspective;
     const dirZ = strafe * perspective;
@@ -4047,6 +4557,19 @@
   function userMove(dt) {
     const player = S.controlled;
     if (!player) return;
+    // B maintenu sans ballon : pressing court d'abord, puis « contenir ».
+    if (applyPressBoost(player, dt)) return;
+    if (player.contain && S.ball.owner !== player) {
+      moveControlledPlayer(
+        player,
+        containControl(player),
+        controlledTeam(),
+        dt,
+        false,
+        0.66,
+      );
+      return;
+    }
     moveControlledPlayer(player, input, controlledTeam(), dt);
   }
 
@@ -4089,14 +4612,33 @@
     animation.phase += dt * (5 + Math.min(visualSpeed, 8) * 1.15);
     animation.kick = Math.max(0, animation.kick - dt);
     const kick = animation.kick > 0 ? Math.sin((animation.kick / 0.3) * Math.PI) : 0;
-    const swing = Math.sin(animation.phase) * stride * 0.62;
-    animation.legs[0].rotation.x = swing + kick * 0.8;
-    animation.legs[1].rotation.x = -swing;
-    animation.arms[0].rotation.x = -swing * 0.72;
-    animation.arms[1].rotation.x = swing * 0.72;
-    animation.torso.rotation.x = -0.035 * stride - (player.lungeTimer > 0 ? 0.28 : 0);
+    const swing = Math.sin(animation.phase) * stride * 0.72;
+    const swingOther = Math.sin(animation.phase + Math.PI) * stride * 0.72;
+    animation.legs[0].rotation.x = swing + kick * 0.85;
+    animation.legs[1].rotation.x = swingOther;
+    // Genoux : la jambe plie quand elle revient en arrière.
+    if (animation.knees) {
+      animation.knees[0].rotation.x = Math.max(0, -swing) * 1.2;
+      animation.knees[1].rotation.x = Math.max(0, -swingOther) * 1.2;
+    }
+    animation.arms[0].rotation.x = -swing * 0.7;
+    animation.arms[1].rotation.x = swing * 0.7;
+    // Coudes pliés, davantage quand le coureur accélère.
+    if (animation.forearms) {
+      animation.forearms[0].rotation.x = -0.45 - stride * 0.6;
+      animation.forearms[1].rotation.x = -0.45 - stride * 0.6;
+    }
+    // La tête reste tournée vers le jeu et suit légèrement la foulée.
+    if (animation.head) {
+      animation.head.rotation.x =
+        -0.05 + Math.sin(animation.phase * 2) * 0.05 * stride;
+      animation.head.rotation.y =
+        Math.sin(animation.phase * 0.5 + player.index) * 0.12 * stride;
+    }
+    animation.torso.rotation.x =
+      -0.05 * stride - (player.lungeTimer > 0 ? 0.34 : 0);
     animation.torso.rotation.z = clamp(-dx * 0.02, -0.08, 0.08);
-    const bob = stride > 0.05 ? Math.abs(Math.sin(animation.phase * 2 + player.index)) * 0.045 : 0;
+    const bob = stride > 0.05 ? Math.abs(Math.sin(animation.phase * 2 + player.index)) * 0.05 : 0;
     mesh.position.y = damp(mesh.position.y, bob, 12, dt);
   }
 
@@ -4111,6 +4653,19 @@
     animation.arms[1].rotation.x = damp(animation.arms[1].rotation.x, raised, 7, dt);
     animation.legs[0].rotation.x = damp(animation.legs[0].rotation.x, 0, 9, dt);
     animation.legs[1].rotation.x = damp(animation.legs[1].rotation.x, 0, 9, dt);
+    if (animation.knees) {
+      animation.knees[0].rotation.x = damp(animation.knees[0].rotation.x, 0, 9, dt);
+      animation.knees[1].rotation.x = damp(animation.knees[1].rotation.x, 0, 9, dt);
+    }
+    if (animation.forearms) {
+      // Bras tendus vers le ciel.
+      animation.forearms[0].rotation.x = damp(animation.forearms[0].rotation.x, -0.2, 7, dt);
+      animation.forearms[1].rotation.x = damp(animation.forearms[1].rotation.x, -0.2, 7, dt);
+    }
+    if (animation.head) {
+      animation.head.rotation.x = damp(animation.head.rotation.x, -0.18, 6, dt);
+      animation.head.rotation.y = damp(animation.head.rotation.y, 0, 6, dt);
+    }
     animation.torso.rotation.x = damp(animation.torso.rotation.x, -0.08, 6, dt);
     animation.torso.rotation.z = damp(animation.torso.rotation.z, 0, 6, dt);
 
@@ -4144,7 +4699,23 @@
       if (S.remoteControlled && S.remoteControlled.lungeTimer > 0) {
         updateUserLunge(S.remoteControlled, dt);
       } else if (S.remoteControlled) {
-        moveControlledPlayer(S.remoteControlled, S.online.remoteInput, 1, dt);
+        if (applyPressBoost(S.remoteControlled, dt)) {
+          // L'élan de pressing du joueur distant a été appliqué.
+        } else if (
+          S.remoteControlled.contain &&
+          S.ball.owner !== S.remoteControlled
+        ) {
+          moveControlledPlayer(
+            S.remoteControlled,
+            containControl(S.remoteControlled),
+            1,
+            dt,
+            false,
+            0.66,
+          );
+        } else {
+          moveControlledPlayer(S.remoteControlled, S.online.remoteInput, 1, dt);
+        }
       }
     } else if (!isServerSim()) {
       S.remoteControlled = null;
@@ -5124,6 +5695,7 @@
     const dt = Math.min(0.05, Math.max(0.001, (now - S.lastFrame) / 1000));
     S.lastFrame = now;
     updateMatch(dt);
+    if (!S.paused) updateCrowdVisual(dt);
     if (
       isOnlineClient() &&
       S.online.matchStarted &&
@@ -5207,12 +5779,13 @@
       element.addEventListener('contextmenu', (event) => event.preventDefault());
     };
 
-    const bindHold = (element, kind, pointerKey) => {
+    // A : tir au maintien (charge de puissance), tacle sans ballon.
+    const bindActionA = (element) => {
       if (!element) return;
       element.addEventListener('pointerdown', (event) => {
         event.preventDefault();
-        if (!startCharge(kind)) return;
-        input[pointerKey] = event.pointerId;
+        if (!actionA()) return;
+        input.shootPointerId = event.pointerId;
         try {
           element.setPointerCapture(event.pointerId);
         } catch (_) {
@@ -5221,16 +5794,41 @@
       });
       element.addEventListener('contextmenu', (event) => event.preventDefault());
       element.addEventListener('pointerup', () => {
-        input[pointerKey] = null;
-        releaseCharge(kind);
+        input.shootPointerId = null;
+        releaseCharge('shoot');
       });
       element.addEventListener('pointercancel', () => {
-        input[pointerKey] = null;
-        releaseCharge(kind);
+        input.shootPointerId = null;
+        releaseCharge('shoot');
       });
     };
-    bindHold(el.btnShoot, 'shoot', 'shootPointerId');
-    bindHold(el.btnPass, 'pass', 'passPointerId');
+
+    // B : passe au maintien (profondeur au-delà du seuil) ; sans ballon,
+    // appui court = pressing et maintien = contenir.
+    const bindActionB = (element) => {
+      if (!element) return;
+      element.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        actionB();
+        input.passPointerId = event.pointerId;
+        try {
+          element.setPointerCapture(event.pointerId);
+        } catch (_) {
+          // La capture n'est pas indispensable : window reçoit aussi le relâchement.
+        }
+      });
+      element.addEventListener('contextmenu', (event) => event.preventDefault());
+      element.addEventListener('pointerup', () => {
+        input.passPointerId = null;
+        releaseActionB();
+      });
+      element.addEventListener('pointercancel', () => {
+        input.passPointerId = null;
+        releaseActionB();
+      });
+    };
+    bindActionA(el.btnShoot);
+    bindActionB(el.btnPass);
 
     ['pointerup', 'pointercancel'].forEach((name) => {
       window.addEventListener(name, (event) => {
@@ -5240,13 +5838,12 @@
         }
         if (input.passPointerId !== null && input.passPointerId === event.pointerId) {
           input.passPointerId = null;
-          releaseCharge('pass');
+          releaseActionB();
         }
       });
     });
 
-    bindPress(el.btnTackle, userTackle);
-    bindPress(el.btnSwitch, userSwitch);
+    bindPress(el.btnSwitch, actionC);
     bindPress(el.btnPause, togglePause);
     bindPress(el.btnSound, toggleMute);
     bindPress(el.btnResume, resumeGame);
@@ -5335,10 +5932,9 @@
         event.preventDefault();
       }
       if (event.repeat) return;
-      if (event.code === 'Space') startCharge('shoot');
-      if (event.code === 'KeyE' || event.code === 'KeyF') startCharge('pass');
-      if (event.code === 'KeyX') userTackle();
-      if (event.code === 'KeyQ') userSwitch();
+      if (event.code === 'Space' || event.code === 'KeyX') actionA();
+      if (event.code === 'KeyE' || event.code === 'KeyF') actionB();
+      if (event.code === 'KeyQ') actionC();
       if (event.code === 'KeyP') togglePause();
       if (event.code === 'KeyM') toggleMute();
       if (event.code === 'Escape') {
@@ -5353,7 +5949,7 @@
     window.addEventListener('keyup', (event) => {
       keys[event.code] = false;
       if (event.code === 'Space') releaseCharge('shoot');
-      if (event.code === 'KeyE' || event.code === 'KeyF') releaseCharge('pass');
+      if (event.code === 'KeyE' || event.code === 'KeyF') releaseActionB();
     });
 
     window.addEventListener('blur', () => {
@@ -5363,6 +5959,7 @@
       input.sprint = false;
       input.shootPointerId = null;
       input.passPointerId = null;
+      resetUserModes();
       resetStick();
       cancelCharge();
     });

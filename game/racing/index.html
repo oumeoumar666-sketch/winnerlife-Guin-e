@@ -30,6 +30,17 @@
     </div>
 
     <div id="modeBadge" class="mode-badge hidden">SPECTATEUR</div>
+
+    <!-- Course à la mort : blindage, chargeur et objets du pilote. -->
+    <div id="combatPanel" class="combat-panel hidden">
+      <div class="hp-track" aria-label="Points de vie">
+        <div id="hpFill" class="hp-fill"></div>
+        <span id="hpText" class="hp-text">100</span>
+      </div>
+      <div id="ammoPill" class="ammo-pill">🔫 <span id="ammoText">0</span></div>
+      <div id="shieldPill" class="shield-pill hidden"> bouclier </div>
+    </div>
+
     <div id="message" class="message hidden"></div>
 
     <div class="right-stack">
@@ -57,6 +68,9 @@
         </button>
       </div>
     </div>
+
+    <!-- Barre d’objets : tir, roquette, clous, bombe, bouclier, soin. -->
+    <div id="invBar" class="inv-bar hidden"></div>
 
     <button id="btnHudExit" class="hud-exit" aria-label="Quitter la course">✕</button>
   </div>

@@ -35,6 +35,12 @@
     btnGas: $('btnGas'),
     btnBrake: $('btnBrake'),
     btnHudExit: $('btnHudExit'),
+    combatPanel: $('combatPanel'),
+    hpFill: $('hpFill'),
+    hpText: $('hpText'),
+    ammoText: $('ammoText'),
+    shieldPill: $('shieldPill'),
+    invBar: $('invBar'),
   };
   const minimapCtx = el.minimap.getContext('2d');
 
@@ -78,6 +84,23 @@
     adaptive: { frames: 0, elapsed: 0, lowered: false },
     started: false,
     fps: 60,
+    // Course à la mort : blindage, objets et décors.
+    combat: false,
+    environment: null,
+    groundMesh: null,
+    gridMesh: null,
+    entityGroup: null,
+    pickups: new Map(),
+    traps: new Map(),
+    projectiles: new Map(),
+    particles: [],
+    ownHp: null,
+    ownAmmo: 0,
+    ownInventory: {},
+    ownShieldMs: 0,
+    ownEliminated: false,
+    invSignature: '',
+    lastActionAt: 0,
   };
 
   // ---------------------------------------------------------------- Utils
@@ -153,6 +176,97 @@
 
   // ------------------------------------------------------------- Three.js
 
+  // Quatre ambiances post-apocalyptiques tirées au sort à chaque manche.
+  const ENV_PALETTES = {
+    terre_battue: {
+      sky: 0x241708,
+      fog: 0x5a421f,
+      fogDensity: 0.0034,
+      ground: 0x58401f,
+      grid: 0x8a6a3a,
+      gridOpacity: 0.16,
+      road: 0x43301a,
+      shoulder: 0x4e3a1f,
+      stripLeft: [0xe0b060, 0x5a4022],
+      stripRight: [0xc98a3d, 0x4a3419],
+      edge: [0xd8b878, 0xc9a05a],
+      dash: 0xc9a05a,
+      wall: 0x2e2413,
+      neonA: 0xe0b060,
+      neonB: 0xc98a3d,
+    },
+    ville_conakry: {
+      sky: 0x06030a,
+      fog: 0x08050f,
+      fogDensity: 0.0021,
+      ground: 0x08050e,
+      grid: 0x2b1c40,
+      gridOpacity: 0.42,
+      road: 0x1b1424,
+      shoulder: 0x100a18,
+      stripLeft: [0xe9c46a, 0x3a2a55],
+      stripRight: [0x8c6bff, 0x2a1d3e],
+      edge: [0xe9c46a, 0x8c6bff],
+      dash: 0xe9c46a,
+      wall: 0x0e0916,
+      neonA: 0xe9c46a,
+      neonB: 0x8c6bff,
+    },
+    foret: {
+      sky: 0x07130b,
+      fog: 0x0f2717,
+      fogDensity: 0.0044,
+      ground: 0x12291a,
+      grid: 0x1f4a2c,
+      gridOpacity: 0.14,
+      road: 0x2b2a1c,
+      shoulder: 0x1d2b1a,
+      stripLeft: [0x9ad06a, 0x24401f],
+      stripRight: [0x6fbf58, 0x1e3a22],
+      edge: [0xa8d888, 0x8fc46f],
+      dash: 0x8fc46f,
+      wall: 0x15231a,
+      neonA: 0x9ad06a,
+      neonB: 0x6fbf58,
+    },
+    montagnes: {
+      sky: 0x0b1420,
+      fog: 0x33465c,
+      fogDensity: 0.0027,
+      ground: 0x333d48,
+      grid: 0x51637a,
+      gridOpacity: 0.2,
+      road: 0x232932,
+      shoulder: 0x2c333d,
+      stripLeft: [0xbfd4ea, 0x3a4452],
+      stripRight: [0x8fb8dd, 0x333c48],
+      edge: [0xd7e4f2, 0xb9cde2],
+      dash: 0xb9cde2,
+      wall: 0x1c222b,
+      neonA: 0xbfd4ea,
+      neonB: 0x8fb8dd,
+    },
+  };
+
+  function envPalette(environment) {
+    return ENV_PALETTES[environment] ?? ENV_PALETTES.ville_conakry;
+  }
+
+  /** Recolore le ciel, le brouillard, le sol et la grille selon le décor. */
+  function applyEnvironment(environment) {
+    const env = envPalette(environment);
+    if (S.scene?.background?.setHex) S.scene.background.setHex(env.sky);
+    if (S.scene?.fog) {
+      S.scene.fog.color.setHex(env.fog);
+      S.scene.fog.density = env.fogDensity;
+    }
+    if (S.groundMesh) S.groundMesh.material.color.setHex(env.ground);
+    if (S.gridMesh) {
+      S.gridMesh.material.color.setHex(env.grid);
+      S.gridMesh.material.opacity = env.gridOpacity;
+    }
+  }
+
   function initThree() {
     if (S.renderer) return;
     if (!window.THREE) throw new Error('Le moteur 3D WebGL n’a pas pu être chargé.');
@@ -192,12 +306,14 @@
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = -0.07;
     S.scene.add(ground);
+    S.groundMesh = ground;
 
     const grid = new THREE.GridHelper(1600, 80, 0x2b1c40, 0x150e21);
     grid.position.y = -0.04;
     grid.material.transparent = true;
     grid.material.opacity = 0.42;
     S.scene.add(grid);
+    S.gridMesh = grid;
 
     addStars();
     addMoon();
@@ -345,12 +461,15 @@
     return track.curve[low] ?? 0;
   }
 
-  function ensureTrack(trackData) {
-    if (S.track && S.track.id === trackData.id) return;
+  function ensureTrack(trackData, environment) {
+    const env = environment ?? null;
+    if (S.track && S.track.id === trackData.id && S.environment === env) return;
     if (S.trackGroup) disposeObject(S.trackGroup);
     S.track = prepareTrack(trackData);
-    S.trackGroup = buildTrackGroup(S.track);
+    S.environment = env;
+    S.trackGroup = buildTrackGroup(S.track, env);
     S.scene.add(S.trackGroup);
+    applyEnvironment(env);
     buildMinimapBase(S.track);
   }
 
@@ -595,14 +714,274 @@
     group.add(sign);
   }
 
-  function buildTrackGroup(track) {
+  /** Graine déterministe : le décor dépend du circuit et du tirage au sort. */
+  function sceneryRandom(environment, trackId) {
+    const key = `${environment ?? 'ville_conakry'}|${trackId}`;
+    let seed = 2166136261;
+    for (let i = 0; i < key.length; i += 1) {
+      seed ^= key.charCodeAt(i);
+      seed = Math.imul(seed, 16777619);
+    }
+    return mulberry32(seed >>> 0);
+  }
+
+  /** Placement aléatoire le long du circuit, hors des murets. */
+  function makeScatter(track, random) {
+    return (minLateral, maxLateral) => {
+      const index = Math.floor(random() * track.n);
+      const sample = sampleAt(track, track.length * (index / track.n));
+      const side = random() < 0.5 ? -1 : 1;
+      const lateral =
+        side * (track.half + minLateral + random() * (maxLateral - minLateral));
+      return offsetSample(sample, lateral);
+    };
+  }
+
+  function finishInstances(...meshes) {
+    for (const mesh of meshes) {
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  /** Épaves, bidons en feu et piles de pneus : l’ambiance morte de la course. */
+  function addDeathDebris(group, scatter, random) {
+    const wreckMat = new THREE.MeshLambertMaterial({ color: 0x4a4038 });
+    const rustMat = new THREE.MeshLambertMaterial({ color: 0x6b3f22 });
+    const darkMat = new THREE.MeshLambertMaterial({ color: 0x17141a });
+    const flameMat = new THREE.MeshBasicMaterial({ color: 0xff8a3d });
+
+    for (let i = 0; i < 16; i += 1) {
+      const point = scatter(3.2, 16);
+      const holder = new THREE.Group();
+      const kind = i % 3;
+      if (kind === 0) {
+        const body = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.9, 4.4), wreckMat);
+        body.position.y = 0.55;
+        holder.add(body);
+        const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.8, 1.9), rustMat);
+        cabin.position.set(0.1, 1.3, -0.3);
+        cabin.rotation.z = 0.08;
+        holder.add(cabin);
+        for (const side of [-1, 1]) {
+          const wheel = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.45, 0.45, 0.3, 8),
+            darkMat,
+          );
+          wheel.rotation.z = Math.PI / 2;
+          wheel.position.set(side * 1.05, 0.4, 1.3);
+          holder.add(wheel);
+        }
+      } else if (kind === 1) {
+        for (let barrel = 0; barrel < 3; barrel += 1) {
+          const lit = barrel === 0 && i % 2 === 0;
+          const drum = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.42, 0.42, 1.1, 8),
+            lit ? flameMat : rustMat,
+          );
+          drum.position.set((random() - 0.5) * 1.7, 0.55, (random() - 0.5) * 1.7);
+          holder.add(drum);
+        }
+      } else {
+        for (let tyre = 0; tyre < 4; tyre += 1) {
+          const stack = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.18, 6, 12), darkMat);
+          stack.rotation.x = Math.PI / 2;
+          stack.position.y = 0.2 + tyre * 0.34;
+          holder.add(stack);
+        }
+      }
+      holder.position.set(point.x, 0, point.z);
+      holder.rotation.y = random() * Math.PI * 2;
+      group.add(holder);
+    }
+  }
+
+  /** Décor complet selon l’environnement tiré au sort de la manche. */
+  function addScenery(group, track, environment) {
+    const env = environment ?? 'ville_conakry';
+    const random = sceneryRandom(env, track.id);
+    const scatter = makeScatter(track, random);
+    const white = () => new THREE.MeshLambertMaterial({ color: 0xffffff });
+    const dummy = new THREE.Object3D();
+    const colour = new THREE.Color();
+
+    if (env === 'foret') {
+      // Forêt dense : troncs et cimes jusqu’au muret.
+      const count = 150;
+      const trunks = new THREE.InstancedMesh(
+        new THREE.CylinderGeometry(0.32, 0.5, 4, 5),
+        white(),
+        count,
+      );
+      const crowns = new THREE.InstancedMesh(
+        new THREE.ConeGeometry(2.5, 7, 6),
+        white(),
+        count,
+      );
+      for (let i = 0; i < count; i += 1) {
+        const point = scatter(3, 60);
+        const scale = 0.7 + random() * 1.2;
+        dummy.position.set(point.x, 2 * scale, point.z);
+        dummy.rotation.y = random() * Math.PI;
+        dummy.scale.set(scale, scale, scale);
+        dummy.updateMatrix();
+        trunks.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.27 + random() * 0.06, 0.3, 0.09 + random() * 0.07);
+        trunks.setColorAt(i, colour);
+        dummy.position.y = 7.4 * scale;
+        dummy.updateMatrix();
+        crowns.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.29 + random() * 0.07, 0.45, 0.13 + random() * 0.12);
+        crowns.setColorAt(i, colour);
+      }
+      finishInstances(trunks, crowns);
+      group.add(trunks);
+      group.add(crowns);
+    } else if (env === 'montagnes') {
+      // Chaîne de montagnes enneigées et rochers de basalte.
+      const count = 48;
+      const peaks = new THREE.InstancedMesh(new THREE.ConeGeometry(1, 1, 7), white(), count);
+      const caps = new THREE.InstancedMesh(new THREE.ConeGeometry(1, 1, 7), white(), count);
+      const rocks = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0), white(), 60);
+      for (let i = 0; i < count; i += 1) {
+        const point = scatter(170, 460);
+        const height = 34 + random() * 66;
+        const width = 36 + random() * 64;
+        dummy.position.set(point.x, height / 2 - 5, point.z);
+        dummy.rotation.y = random() * Math.PI;
+        dummy.scale.set(width, height, width);
+        dummy.updateMatrix();
+        peaks.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.58 + random() * 0.05, 0.16, 0.14 + random() * 0.1);
+        peaks.setColorAt(i, colour);
+        dummy.position.y = height - height * 0.16 - 5;
+        dummy.scale.set(width * 0.3, height * 0.32, width * 0.3);
+        dummy.updateMatrix();
+        caps.setMatrixAt(i, dummy.matrix);
+        colour.setRGB(0.86, 0.9, 0.96);
+        caps.setColorAt(i, colour);
+      }
+      for (let i = 0; i < 60; i += 1) {
+        const point = scatter(3, 30);
+        const scale = 0.8 + random() * 3;
+        dummy.position.set(point.x, scale * 0.4, point.z);
+        dummy.rotation.set(random(), random() * Math.PI, random());
+        dummy.scale.set(scale, scale * 0.8, scale);
+        dummy.updateMatrix();
+        rocks.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.58, 0.1, 0.16 + random() * 0.12);
+        rocks.setColorAt(i, colour);
+      }
+      finishInstances(peaks, caps, rocks);
+      group.add(peaks);
+      group.add(caps);
+      group.add(rocks);
+    } else if (env === 'terre_battue') {
+      // Poussière : rochers, buissons morts et collines au loin.
+      const rocks = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(1, 0), white(), 70);
+      const bushes = new THREE.InstancedMesh(new THREE.ConeGeometry(1, 1.7, 5), white(), 60);
+      const hills = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 7, 5), white(), 26);
+      for (let i = 0; i < 70; i += 1) {
+        const point = scatter(3, 32);
+        const scale = 0.7 + random() * 3;
+        dummy.position.set(point.x, scale * 0.45, point.z);
+        dummy.rotation.set(random(), random() * Math.PI, random());
+        dummy.scale.set(scale, scale * 0.85, scale);
+        dummy.updateMatrix();
+        rocks.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.08 + random() * 0.04, 0.28, 0.17 + random() * 0.12);
+        rocks.setColorAt(i, colour);
+      }
+      for (let i = 0; i < 60; i += 1) {
+        const point = scatter(2.6, 22);
+        const scale = 0.5 + random() * 1.1;
+        dummy.position.set(point.x, 0.8 * scale, point.z);
+        dummy.rotation.y = random() * Math.PI;
+        dummy.scale.set(scale, scale, scale);
+        dummy.updateMatrix();
+        bushes.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.11, 0.4, 0.16 + random() * 0.14);
+        bushes.setColorAt(i, colour);
+      }
+      for (let i = 0; i < 26; i += 1) {
+        const point = scatter(140, 430);
+        const width = 34 + random() * 60;
+        dummy.position.set(point.x, -3, point.z);
+        dummy.rotation.y = random() * Math.PI;
+        dummy.scale.set(width, 9 + random() * 12, width);
+        dummy.updateMatrix();
+        hills.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.09, 0.34, 0.13 + random() * 0.06);
+        hills.setColorAt(i, colour);
+      }
+      finishInstances(rocks, bushes, hills);
+      group.add(rocks);
+      group.add(bushes);
+      group.add(hills);
+    } else {
+      // Ville de Conakry : immeubles en ruine et lumières du port.
+      const buildings = new THREE.InstancedMesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        white(),
+        85,
+      );
+      const lightPositions = [];
+      const lightColours = [];
+      const palette = [0xe9c46a, 0x8c6bff, 0x4adea0, 0xff8a3d];
+      for (let i = 0; i < 85; i += 1) {
+        const point = scatter(22, 100);
+        const width = 4 + random() * 12;
+        const depth = 4 + random() * 14;
+        const height = 6 + random() * 38;
+        dummy.position.set(point.x, height / 2 - 0.1, point.z);
+        dummy.rotation.y = random() * Math.PI;
+        dummy.scale.set(width, height, depth);
+        dummy.updateMatrix();
+        buildings.setMatrixAt(i, dummy.matrix);
+        colour.setHSL(0.69 + random() * 0.09, 0.38, 0.035 + random() * 0.05);
+        buildings.setColorAt(i, colour);
+        if (i % 5 === 0) {
+          lightPositions.push(point.x, height + 0.6, point.z);
+          const light = new THREE.Color(palette[i % palette.length]);
+          lightColours.push(light.r, light.g, light.b);
+        }
+      }
+      finishInstances(buildings);
+      group.add(buildings);
+
+      const cityGeometry = new THREE.BufferGeometry();
+      cityGeometry.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute(lightPositions, 3),
+      );
+      cityGeometry.setAttribute('color', new THREE.Float32BufferAttribute(lightColours, 3));
+      group.add(
+        new THREE.Points(
+          cityGeometry,
+          new THREE.PointsMaterial({
+            size: 2.1,
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.9,
+            depthWrite: false,
+            fog: false,
+          }),
+        ),
+      );
+    }
+
+    addDeathDebris(group, scatter, random);
+  }
+
+  function buildTrackGroup(track, environment) {
+    const env = envPalette(environment);
     const group = new THREE.Group();
     group.name = 'circuit';
 
     const road = new THREE.Mesh(
       ribbonGeometry(track, -track.half, track.half, 0.01),
       new THREE.MeshLambertMaterial({
-        color: 0x1b1424,
+        color: env.road,
         emissive: 0x05030a,
         side: THREE.DoubleSide,
       }),
@@ -611,25 +990,23 @@
 
     const shoulder = new THREE.Mesh(
       ribbonGeometry(track, -track.half - 2.6, track.half + 2.6, -0.02),
-      new THREE.MeshLambertMaterial({ color: 0x100a18, side: THREE.DoubleSide }),
+      new THREE.MeshLambertMaterial({ color: env.shoulder, side: THREE.DoubleSide }),
     );
     group.add(shoulder);
 
     group.add(
-      colouredStrip(track, -track.half - 1.25, -track.half, 0.035, [
-        0xe9c46a,
-        0x3a2a55,
-      ]),
+      colouredStrip(track, -track.half - 1.25, -track.half, 0.035, env.stripLeft),
     );
     group.add(
-      colouredStrip(track, track.half, track.half + 1.25, 0.035, [
-        0x8c6bff,
-        0x2a1d3e,
-      ]),
+      colouredStrip(track, track.half, track.half + 1.25, 0.035, env.stripRight),
     );
 
-    group.add(flatStrip(track, -track.half - 0.28, -track.half - 0.06, 0.06, 0xe9c46a, 0.9));
-    group.add(flatStrip(track, track.half + 0.06, track.half + 0.28, 0.06, 0x8c6bff, 0.9));
+    group.add(
+      flatStrip(track, -track.half - 0.28, -track.half - 0.06, 0.06, env.edge[0], 0.9),
+    );
+    group.add(
+      flatStrip(track, track.half + 0.06, track.half + 0.28, 0.06, env.edge[1], 0.9),
+    );
 
     // Ligne centrale discontinue.
     const dashPositions = [];
@@ -660,7 +1037,7 @@
       new THREE.Mesh(
         dashGeometry,
         new THREE.MeshBasicMaterial({
-          color: 0xe9c46a,
+          color: env.dash,
           transparent: true,
           opacity: 0.4,
           side: THREE.DoubleSide,
@@ -670,7 +1047,7 @@
 
     // Murets et néons de bord.
     const wallMaterial = new THREE.MeshLambertMaterial({
-      color: 0x0e0916,
+      color: env.wall,
       side: THREE.DoubleSide,
     });
     for (const side of [-1, 1]) {
@@ -682,7 +1059,7 @@
           side * (track.half + 1.45),
           side * (track.half + 1.68),
           0.84,
-          side < 0 ? 0xe9c46a : 0x8c6bff,
+          side < 0 ? env.neonA : env.neonB,
           0.98,
         ),
       );
@@ -717,60 +1094,8 @@
     addBillboard(group, track, track.length * 0.48, -1, 'GNF', 'CHAMPIONSHIP', '#8c6bff');
     addBillboard(group, track, track.length * 0.81, 1, 'NIGHT', 'RACING', '#4adea0');
 
-    // Immeubles et lumières de ville.
-    const random = mulberry32(7319);
-    const buildings = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(1, 1, 1),
-      new THREE.MeshLambertMaterial({ color: 0xffffff }),
-      85,
-    );
-    const dummy = new THREE.Object3D();
-    const colour = new THREE.Color();
-    const lightPositions = [];
-    const lightColours = [];
-    const palette = [0xe9c46a, 0x8c6bff, 0x4adea0, 0xff8a3d];
-    for (let i = 0; i < 85; i += 1) {
-      const index = Math.floor(random() * track.n);
-      const sample = sampleAt(track, track.length * (index / track.n));
-      const side = random() < 0.5 ? -1 : 1;
-      const lateral = side * (track.half + 22 + random() * 78);
-      const point = offsetSample(sample, lateral);
-      const width = 4 + random() * 12;
-      const depth = 4 + random() * 14;
-      const height = 6 + random() * 38;
-      dummy.position.set(point.x, height / 2 - 0.1, point.z);
-      dummy.rotation.y = random() * Math.PI;
-      dummy.scale.set(width, height, depth);
-      dummy.updateMatrix();
-      buildings.setMatrixAt(i, dummy.matrix);
-      colour.setHSL(0.69 + random() * 0.09, 0.38, 0.035 + random() * 0.05);
-      buildings.setColorAt(i, colour);
-      if (i % 5 === 0) {
-        lightPositions.push(point.x, height + 0.6, point.z);
-        const light = new THREE.Color(palette[i % palette.length]);
-        lightColours.push(light.r, light.g, light.b);
-      }
-    }
-    buildings.instanceMatrix.needsUpdate = true;
-    if (buildings.instanceColor) buildings.instanceColor.needsUpdate = true;
-    group.add(buildings);
-
-    const cityGeometry = new THREE.BufferGeometry();
-    cityGeometry.setAttribute('position', new THREE.Float32BufferAttribute(lightPositions, 3));
-    cityGeometry.setAttribute('color', new THREE.Float32BufferAttribute(lightColours, 3));
-    group.add(
-      new THREE.Points(
-        cityGeometry,
-        new THREE.PointsMaterial({
-          size: 2.1,
-          vertexColors: true,
-          transparent: true,
-          opacity: 0.9,
-          depthWrite: false,
-          fog: false,
-        }),
-      ),
-    );
+    // Décor post-apocalyptique : change à chaque manche avec le tirage au sort.
+    addScenery(group, track, environment);
 
     // Tribune lumineuse près de la ligne.
     const standSample = sampleAt(track, -30);
@@ -982,7 +1307,7 @@
 
     for (const entry of roster) {
       const holder = new THREE.Group();
-      const model = createVehicle(entry);
+      const model = createVehicle({ ...entry, armored: S.combat && entry.type === 'f1' });
       const label = makeLabel(entry.name, entry.color);
       holder.add(model);
       holder.add(label);
@@ -999,6 +1324,9 @@
         entry,
         lastLateral: lateral,
         lean: 0,
+        lastHp: null,
+        smokeAcc: 0,
+        destroyedFx: false,
       });
     }
     updateModeBadge();
@@ -1079,6 +1407,23 @@
     S.socket.on('racing_error', (payload) => {
       showToast(payload?.message || 'Action impossible.', 2600);
     });
+    S.socket.on('racing_combat', (payload) => onCombatEvent(payload));
+  }
+
+  /** Retours instantanés des actions (le reste arrive par instantané). */
+  function onCombatEvent(payload) {
+    if (!payload || !S.combat) return;
+    const own = payload.racerId && payload.racerId === S.ownRacerId;
+    if (payload.type === 'pickup' && own) {
+      const meta = ITEM_META[payload.item];
+      if (meta) showToast(`${meta.icon} ${meta.label} récupéré`, 1400);
+    } else if (payload.type === 'shield' && own) {
+      showToast('🛡️ Bouclier activé', 1500);
+    } else if (payload.type === 'heal' && own) {
+      showToast('❤️ Réparation +40', 1500);
+    } else if (payload.type === 'destroy' && payload.targetId === S.ownRacerId) {
+      showMessage('VÉHICULE DÉTRUIT', 2400);
+    }
   }
 
   function joinRace() {
@@ -1122,10 +1467,20 @@
     S.local.finished = false;
     S.countdownValue = null;
     S.goUntil = 0;
+    // Course à la mort (F1) : armement, objets et décor tiré au sort.
+    S.combat = Boolean(race.combat);
+    S.environment = race.environment ?? null;
+    S.ownHp = null;
+    S.ownAmmo = 0;
+    S.ownInventory = {};
+    S.ownShieldMs = 0;
+    S.ownEliminated = false;
+    S.invSignature = '';
+    ensureEntityGroup();
     el.result.classList.add('hidden');
     el.hud.classList.remove('hidden');
     el.laps.textContent = race.laps;
-    ensureTrack(race.track);
+    ensureTrack(race.track, S.environment);
     ensureCars(race.roster ?? []);
     el.countdown.classList.add('hidden');
     el.message.classList.add('hidden');
@@ -1136,11 +1491,15 @@
     }
     if (race.status === 'countdown') {
       showMessage(race.name, 2200);
+      if (S.combat && S.environment) {
+        showToast(`Décor : ${environmentLabel(S.environment)}`, 2600);
+      }
       updateCountdown(performance.now());
     } else if (race.status === 'racing') {
       showMessage('Départ !', 1200);
     }
     updateModeBadge();
+    updateCombatHud();
   }
 
   function onSnapshot(snapshot) {
@@ -1165,7 +1524,7 @@
         S.local.speed = own.speed;
         S.local.init = true;
         S.local.finished = own.finished;
-      } else if (snapshot.status === 'racing' && !own.finished) {
+      } else if (snapshot.status === 'racing' && !own.finished && !own.eliminated) {
         S.local.active = true;
         const distanceError = own.distance - S.local.distance;
         const lateralError = own.lateral - S.local.lateral;
@@ -1191,10 +1550,25 @@
       showGo();
     }
     if (snapshot.status === 'racing') {
-      S.local.active = Boolean(own && !own.finished);
+      S.local.active = Boolean(own && !own.finished && !own.eliminated);
     }
     if (snapshot.status === 'finished') {
       S.local.active = false;
+    }
+
+    // Course à la mort : blindage, chargeur, objets et dégâts reçus.
+    if (S.combat) {
+      if (own) {
+        const hp = own.hp ?? 100;
+        if (S.ownHp !== null && hp < S.ownHp) onOwnDamage(S.ownHp - hp);
+        S.ownHp = hp;
+        S.ownAmmo = own.ammo ?? 0;
+        S.ownInventory = own.inventory ?? {};
+        S.ownShieldMs = own.shieldMs ?? 0;
+        if (own.eliminated && !S.ownEliminated) onOwnDestroyed();
+        S.ownEliminated = Boolean(own.eliminated);
+      }
+      syncEntities(snapshot);
     }
 
     updateHud(performance.now(), true);
@@ -1349,6 +1723,7 @@
     el.lap.textContent = String(lap);
     const speed = S.local.active ? S.local.speed : own?.speed ?? 0;
     el.speed.textContent = String(Math.round(speed * 3.6));
+    updateCombatHud();
   }
 
   function updateStandings() {
@@ -1365,6 +1740,378 @@
       row.innerHTML = `<span class="pos">${car.position}</span><span class="dot" style="background:${car.color};color:${car.color}"></span><span class="nm">${escapeHtml(car.name)}</span>`;
       el.standings.appendChild(row);
     }
+  }
+
+  // ------------------------------------------- Course à la mort : entités & FX
+
+  const ITEM_META = {
+    gun: { icon: '🔫', color: 0x67e8f9, label: 'Tir' },
+    rocket: { icon: '🚀', color: 0xfb923c, label: 'Roquette' },
+    nails: { icon: '📌', color: 0xfacc15, label: 'Clous' },
+    bomb: { icon: '💣', color: 0xef4444, label: 'Bombe' },
+    shield: { icon: '🛡️', color: 0x60a5fa, label: 'Bouclier' },
+    heal: { icon: '❤️', color: 0x4ade80, label: 'Soin' },
+  };
+
+  function environmentLabel(environment) {
+    const labels = {
+      terre_battue: 'Terre battue',
+      ville_conakry: 'Ville de Conakry',
+      foret: 'Forêt',
+      montagnes: 'Montagnes',
+    };
+    return labels[environment] ?? String(environment ?? '');
+  }
+
+  function ensureEntityGroup() {
+    if (S.entityGroup) disposeObject(S.entityGroup);
+    S.pickups.clear();
+    S.traps.clear();
+    S.projectiles.clear();
+    for (const particle of S.particles) {
+      S.scene.remove(particle.mesh);
+      particle.mesh.geometry.dispose();
+      particle.mesh.material.dispose();
+    }
+    S.particles = [];
+    S.entityGroup = new THREE.Group();
+    S.entityGroup.name = 'objets';
+    S.scene.add(S.entityGroup);
+  }
+
+  function positionEntity(mesh, data) {
+    if (!S.track) return;
+    const sample = sampleAt(S.track, data.distance);
+    const world = offsetSample(sample, data.lateral);
+    mesh.position.x = world.x;
+    mesh.position.z = world.z;
+    mesh.rotation.y = sample.heading;
+  }
+
+  function makePickupMesh(item) {
+    const meta = ITEM_META[item] ?? ITEM_META.gun;
+    const group = new THREE.Group();
+    const crate = new THREE.Mesh(
+      new THREE.BoxGeometry(1.3, 1.1, 1.3),
+      new THREE.MeshLambertMaterial({ color: 0x2a2333 }),
+    );
+    crate.position.y = 0.7;
+    group.add(crate);
+    const core = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9, 0.7, 0.9),
+      new THREE.MeshBasicMaterial({ color: meta.color }),
+    );
+    core.position.y = 0.75;
+    group.add(core);
+    const beacon = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.06, 0.06, 3.2, 6),
+      new THREE.MeshBasicMaterial({ color: meta.color, transparent: true, opacity: 0.32 }),
+    );
+    beacon.position.y = 1.9;
+    group.add(beacon);
+    return group;
+  }
+
+  function makeTrapMesh(kind) {
+    const group = new THREE.Group();
+    if (kind === 'nails') {
+      const plate = new THREE.Mesh(
+        new THREE.CylinderGeometry(1.3, 1.3, 0.1, 12),
+        new THREE.MeshLambertMaterial({ color: 0x1c1a22 }),
+      );
+      plate.position.y = 0.06;
+      group.add(plate);
+      for (let i = 0; i < 7; i += 1) {
+        const spike = new THREE.Mesh(
+          new THREE.ConeGeometry(0.12, 0.6, 6),
+          new THREE.MeshLambertMaterial({ color: 0xd8d8e0 }),
+        );
+        const angle = (i / 7) * Math.PI * 2;
+        spike.position.set(Math.cos(angle) * 0.8, 0.36, Math.sin(angle) * 0.8);
+        group.add(spike);
+      }
+    } else {
+      const bomb = new THREE.Mesh(
+        new THREE.SphereGeometry(0.6, 12, 10),
+        new THREE.MeshLambertMaterial({ color: 0x3a1010, emissive: 0x7a1414 }),
+      );
+      bomb.position.y = 0.6;
+      group.add(bomb);
+      const antenna = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.03, 0.03, 0.7, 5),
+        new THREE.MeshLambertMaterial({ color: 0x9aa0aa }),
+      );
+      antenna.position.y = 1.2;
+      group.add(antenna);
+      const blink = new THREE.Mesh(
+        new THREE.SphereGeometry(0.1, 6, 5),
+        new THREE.MeshBasicMaterial({ color: 0xff3b30 }),
+      );
+      blink.position.y = 1.55;
+      group.add(blink);
+    }
+    return group;
+  }
+
+  function makeRocketMesh() {
+    const group = new THREE.Group();
+    const body = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.18, 1.6, 8),
+      new THREE.MeshLambertMaterial({ color: 0x8d939c }),
+    );
+    body.rotation.x = Math.PI / 2;
+    body.position.y = 0.8;
+    group.add(body);
+    const nose = new THREE.Mesh(
+      new THREE.ConeGeometry(0.18, 0.5, 8),
+      new THREE.MeshLambertMaterial({ color: 0xef4444 }),
+    );
+    nose.rotation.x = Math.PI / 2;
+    nose.position.set(0, 0.8, 1.05);
+    group.add(nose);
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.16, 0.7, 8),
+      new THREE.MeshBasicMaterial({ color: 0xff8a3d }),
+    );
+    flame.rotation.x = -Math.PI / 2;
+    flame.position.set(0, 0.8, -1.15);
+    group.add(flame);
+    return group;
+  }
+
+  function syncEntityList(map, list, build) {
+    if (!S.entityGroup) return;
+    const seen = new Set();
+    for (const data of list) {
+      seen.add(data.id);
+      let entry = map.get(data.id);
+      if (!entry) {
+        const mesh = build(data);
+        positionEntity(mesh, data);
+        S.entityGroup.add(mesh);
+        entry = { mesh, data, phase: Math.random() * Math.PI * 2 };
+        map.set(data.id, entry);
+      } else {
+        entry.data = data;
+        positionEntity(entry.mesh, data);
+      }
+    }
+    for (const [id, entry] of map) {
+      if (!seen.has(id)) {
+        disposeObject(entry.mesh);
+        map.delete(id);
+      }
+    }
+  }
+
+  function syncEntities(snapshot) {
+    if (!S.combat || !S.entityGroup) return;
+    syncEntityList(S.pickups, snapshot.pickups ?? [], (data) => makePickupMesh(data.item));
+    syncEntityList(S.traps, snapshot.traps ?? [], (data) => makeTrapMesh(data.kind));
+    syncEntityList(S.projectiles, snapshot.projectiles ?? [], () => makeRocketMesh());
+  }
+
+  function updateEntities(dt, now) {
+    if (!S.entityGroup || !S.track) return;
+    for (const entry of S.pickups.values()) {
+      entry.mesh.rotation.y += dt * 1.7;
+      entry.mesh.position.y = Math.sin(now * 0.003 + entry.phase) * 0.16;
+    }
+    for (const entry of S.traps.values()) {
+      if (entry.data.kind === 'bomb') {
+        const pulse = 1 + Math.sin(now * 0.012 + entry.phase) * 0.14;
+        entry.mesh.scale.setScalar(pulse);
+      }
+    }
+    // Les roquettes avancent côté client entre deux instantanés serveur.
+    const extrapolation = Math.max(0, now - S.timeB) / 1000;
+    for (const entry of S.projectiles.values()) {
+      const data = entry.data;
+      const distance = data.distance + (data.speed ?? 0) * extrapolation * 0.85;
+      positionEntity(entry.mesh, { ...data, distance });
+    }
+  }
+
+  // ------------------------------------------------------- FX dégâts & fumée
+
+  function spawnParticle({ position, velocity, life, size, color, gravity = 0, grow = 0 }) {
+    if (S.particles.length >= 110) return null;
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(size, size, size),
+      new THREE.MeshBasicMaterial({ color, transparent: true, depthWrite: false }),
+    );
+    mesh.position.copy(position);
+    S.scene.add(mesh);
+    const particle = { mesh, velocity: velocity.clone(), life, maxLife: life, gravity, grow };
+    S.particles.push(particle);
+    return particle;
+  }
+
+  function updateParticles(dt) {
+    for (let i = S.particles.length - 1; i >= 0; i -= 1) {
+      const particle = S.particles[i];
+      particle.life -= dt;
+      if (particle.life <= 0) {
+        S.scene.remove(particle.mesh);
+        particle.mesh.geometry.dispose();
+        particle.mesh.material.dispose();
+        S.particles.splice(i, 1);
+        continue;
+      }
+      particle.velocity.y -= particle.gravity * dt;
+      particle.mesh.position.addScaledVector(particle.velocity, dt);
+      const ratio = Math.max(0, particle.life / particle.maxLife);
+      particle.mesh.material.opacity = Math.min(1, ratio * 1.4);
+      particle.mesh.scale.setScalar(1 + (1 - ratio) * particle.grow);
+    }
+  }
+
+  function burstAt(position, { count, color, speed, life, size, gravity = 0, grow = 0, up = 2 }) {
+    for (let i = 0; i < count; i += 1) {
+      const angle = Math.random() * Math.PI * 2;
+      const force = speed * (0.4 + Math.random() * 0.8);
+      spawnParticle({
+        position,
+        velocity: new THREE.Vector3(
+          Math.cos(angle) * force,
+          up * (0.4 + Math.random()),
+          Math.sin(angle) * force,
+        ),
+        life: life * (0.7 + Math.random() * 0.6),
+        size: size * (0.7 + Math.random() * 0.7),
+        color,
+        gravity,
+        grow,
+      });
+    }
+  }
+
+  function explosionAt(position) {
+    burstAt(position, {
+      count: 14, color: 0xff8a3d, speed: 7, life: 0.55, size: 0.34, gravity: 6, grow: 1.6, up: 4,
+    });
+    burstAt(position, {
+      count: 8, color: 0xff3b30, speed: 4, life: 0.4, size: 0.42, gravity: 2, grow: 1.2, up: 3,
+    });
+    burstAt(position, {
+      count: 10, color: 0x2b2b30, speed: 2.2, life: 1.4, size: 0.5, gravity: -1.2, grow: 3.4, up: 2.4,
+    });
+    flashScreen();
+  }
+
+  function smokeAt(position, dark) {
+    spawnParticle({
+      position,
+      velocity: new THREE.Vector3(
+        (Math.random() - 0.5) * 0.7,
+        1.4 + Math.random(),
+        (Math.random() - 0.5) * 0.7,
+      ),
+      life: 1.1,
+      size: dark ? 0.5 : 0.36,
+      color: dark ? 0x1b1b1f : 0x6d6d75,
+      gravity: -0.6,
+      grow: 2.6,
+    });
+  }
+
+  function hitFlash() {
+    el.flash.classList.add('hit', 'on');
+    clearTimeout(hitFlash._timer);
+    hitFlash._timer = setTimeout(() => el.flash.classList.remove('on', 'hit'), 170);
+  }
+
+  function onOwnDamage(amount) {
+    hitFlash();
+    if (amount >= 25) showMessage('COUP ROUGE !', 900);
+  }
+
+  function onOwnDestroyed() {
+    S.local.active = false;
+    S.eliminated = true;
+    const view = S.views.get(S.ownRacerId);
+    if (view) explosionAt(view.holder.position.clone().setY(1));
+    showMessage('VÉHICULE DÉTRUIT', 2600);
+    updateModeBadge();
+    updateCombatHud();
+  }
+
+  // ------------------------------------------------------- HUD de combat
+
+  function itemCounts() {
+    return { gun: S.ownAmmo, ...S.ownInventory };
+  }
+
+  function renderInventory() {
+    const counts = itemCounts();
+    const items = ['gun', 'rocket', 'nails', 'bomb', 'shield', 'heal'].filter(
+      (item) => (counts[item] ?? 0) > 0,
+    );
+    const signature = items.map((item) => `${item}:${counts[item]}`).join('|');
+    if (signature === S.invSignature) return;
+    S.invSignature = signature;
+    el.invBar.innerHTML = '';
+    for (const item of items) {
+      const button = document.createElement('button');
+      button.className = 'inv-slot';
+      button.dataset.item = item;
+      button.setAttribute('aria-label', ITEM_META[item].label);
+      const icon = document.createElement('span');
+      icon.textContent = ITEM_META[item].icon;
+      const count = document.createElement('small');
+      count.textContent = String(counts[item]);
+      button.appendChild(icon);
+      button.appendChild(count);
+      button.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        button.classList.add('on');
+        useItem(item);
+      });
+      button.addEventListener('pointerup', () => button.classList.remove('on'));
+      button.addEventListener('pointercancel', () => button.classList.remove('on'));
+      el.invBar.appendChild(button);
+    }
+  }
+
+  function updateCombatHud() {
+    const driver = S.combat && Boolean(S.ownRacerId) && Boolean(S.race);
+    el.combatPanel.classList.toggle('hidden', !driver);
+    const canAct =
+      driver &&
+      S.local.active &&
+      !S.finished &&
+      !S.eliminated &&
+      S.race?.status === 'racing';
+    el.invBar.classList.toggle('hidden', !canAct);
+    if (!driver) {
+      if (S.invSignature) {
+        S.invSignature = '';
+        el.invBar.innerHTML = '';
+      }
+      return;
+    }
+    const hp = clamp(S.ownHp ?? 100, 0, 100);
+    el.hpFill.style.width = `${hp}%`;
+    el.hpFill.classList.toggle('low', hp <= 30);
+    el.hpFill.classList.toggle('mid', hp > 30 && hp <= 60);
+    el.hpText.textContent = String(hp);
+    el.ammoText.textContent = String(S.ownAmmo);
+    el.shieldPill.classList.toggle('hidden', S.ownShieldMs <= 0);
+    if (canAct) renderInventory();
+    else if (S.invSignature) {
+      S.invSignature = '';
+      el.invBar.innerHTML = '';
+    }
+  }
+
+  /** Envoie l’usage d’un objet au serveur (il reste seul juge des dégâts). */
+  function useItem(item) {
+    const now = performance.now();
+    if (now - S.lastActionAt < 320) return;
+    if (!S.socket || !S.connected || !S.combat) return;
+    if (S.race?.status !== 'racing' || !S.local.active) return;
+    S.lastActionAt = now;
+    S.socket.emit('racing_action', { tournamentId: S.tournamentId, action: item });
   }
 
   function updateModeBadge() {
@@ -1654,13 +2401,54 @@
       view.holder.rotation.y = sample.heading;
       const lateralDelta = lateral - view.lastLateral;
       view.lastLateral = lateral;
-      const targetLean =
-        view.entry.type === 'moto'
+      const destroyed = Boolean(view.destroyedFx);
+      const targetLean = destroyed
+        ? 0.16
+        : view.entry.type === 'moto'
           ? clamp(-lateralDelta * 22, -0.5, 0.5)
           : clamp(-lateralDelta * 4, -0.08, 0.08);
       view.lean += (targetLean - view.lean) * Math.min(1, dt * 8);
       view.model.rotation.z = view.lean;
-      view.label.visible = distance !== null;
+      view.label.visible = distance !== null && !destroyed;
+
+      // Course à la mort : étincelles sur les coups reçus, fumée selon les PV.
+      if (S.combat) {
+        const snapCar = carFromSnapshot(S.snapB, view.entry.racerId);
+        if (snapCar) {
+          const hp = snapCar.hp ?? 100;
+          if (view.lastHp !== null && hp < view.lastHp && !snapCar.eliminated) {
+            burstAt(view.holder.position.clone().setY(0.9), {
+              count: 6,
+              color: 0xffc14d,
+              speed: 5.5,
+              life: 0.4,
+              size: 0.16,
+              gravity: 8,
+              up: 2.5,
+            });
+          }
+          if (snapCar.eliminated && !view.destroyedFx) {
+            view.destroyedFx = true;
+            explosionAt(view.holder.position.clone().setY(1));
+          }
+          const near =
+            !S.camera || view.holder.position.distanceTo(S.camera.position) < 95;
+          if (near) {
+            if (snapCar.eliminated) {
+              view.smokeAcc += dt * 2.6;
+            } else if (hp <= 25) {
+              view.smokeAcc += dt * 6;
+            } else if (hp <= 50) {
+              view.smokeAcc += dt * 2.4;
+            }
+            while (view.smokeAcc >= 1) {
+              view.smokeAcc -= 1;
+              smokeAt(view.holder.position.clone().setY(1), hp <= 25);
+            }
+          }
+          view.lastHp = hp;
+        }
+      }
     }
   }
 
@@ -1724,6 +2512,31 @@
           S.controls.brake = true;
           el.btnBrake.classList.add('on');
           break;
+        case ' ':
+        case 'f':
+        case 'F':
+          if (event.repeat) break;
+          event.preventDefault();
+          useItem('gun');
+          break;
+        case '1':
+          if (!event.repeat) useItem('gun');
+          break;
+        case '2':
+          if (!event.repeat) useItem('rocket');
+          break;
+        case '3':
+          if (!event.repeat) useItem('nails');
+          break;
+        case '4':
+          if (!event.repeat) useItem('bomb');
+          break;
+        case '5':
+          if (!event.repeat) useItem('shield');
+          break;
+        case '6':
+          if (!event.repeat) useItem('heal');
+          break;
         case 'Escape':
           exitGame();
           break;
@@ -1775,6 +2588,8 @@
       if (S.race && S.track) {
         predictLocal(dt);
         updateCars(dt, now);
+        updateEntities(dt, now);
+        updateParticles(dt);
         updateCamera(dt);
         updateCountdown(now);
         updateHud(now);

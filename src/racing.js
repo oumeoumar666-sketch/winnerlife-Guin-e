@@ -26,6 +26,39 @@ const MAX_LAPS = 10;
 const MAX_INPUT_RATE = 40; // messages par seconde et par pilote
 
 // ---------------------------------------------------------------------------
+// Course à la mort (F1 uniquement) : blindage, dégâts, pièges, décors tirés
+// au sort. La MotoGP reste une course classique, sans armement.
+// ---------------------------------------------------------------------------
+
+const CAR_MAX_HP = 100;
+const GUN_AMMO_MAX = 5; // chargeur complet ramassé sur la piste
+const INVENTORY_CAPACITY = 4; // objets transportables au total
+const SHIELD_MS = 6_000;
+const SHIELD_REDUCTION = 0.75; // le bouclier absorbe 75 % des dégâts
+const HEAL_AMOUNT = 40;
+const ROCKET_DAMAGE = 30;
+const ROCKET_SPEED_BONUS = 26;
+const ROCKET_TTL_MS = 3_500;
+const NAILS_DAMAGE = 18;
+const NAILS_TTL_MS = 45_000;
+const BOMB_DAMAGE = 30;
+const BOMB_TTL_MS = 30_000;
+const GUN_DAMAGE = 12;
+const GUN_RANGE = 45;
+const GUN_LATERAL = 4.5;
+const RAM_DAMAGE_MAX = 22;
+const RAM_COOLDOWN_MS = 700;
+const TRAP_ARM_MS = 600;
+const PICKUP_COUNT = 14;
+const ACTION_COOLDOWN_MS = 400;
+const BOT_ACTION_MS = 1_800;
+
+const ITEMS = ['gun', 'rocket', 'nails', 'bomb', 'shield', 'heal'];
+
+/** Décor post-apocalyptique tiré au sort à chaque manche. */
+const ENVIRONMENTS = ['terre_battue', 'ville_conakry', 'foret', 'montagnes'];
+
+// ---------------------------------------------------------------------------
 // Véhicules (modèles originaux, réglages équilibrés)
 // ---------------------------------------------------------------------------
 
@@ -115,8 +148,8 @@ const TRACK_DEFS = {
     name: 'Baie de Conakry',
     city: 'Conakry',
     discipline: 'f1',
-    width: 15,
-    description: 'Circuit urbain rapide en bord de mer, deux longues lignes droites.',
+    width: 22,
+    description: 'Piste élargie pour la course à la mort : deux longues lignes droites.',
     control: [
       { x: -160, z: -100 }, { x: -60, z: -135 }, { x: 60, z: -130 },
       { x: 150, z: -85 }, { x: 190, z: 0 }, { x: 175, z: 85 },
@@ -130,8 +163,8 @@ const TRACK_DEFS = {
     name: 'Kaloum Night',
     city: 'Kaloum',
     discipline: 'f1',
-    width: 14,
-    description: 'Tracé technique de nuit, virages serrés et relance vers le port.',
+    width: 22,
+    description: 'Piste élargie de nuit : virages serrés et relance vers le port.',
     control: [
       { x: -140, z: -120 }, { x: 0, z: -150 }, { x: 130, z: -110 },
       { x: 190, z: -20 }, { x: 170, z: 80 }, { x: 100, z: 120 },
@@ -391,6 +424,16 @@ function createCar({ racer, slot, track }) {
     disconnected: false,
     lastInputAt: 0,
     input: { steer: 0, throttle: 0, brake: 0 },
+    // Course à la mort (F1) : blindage, chargeur et inventaire d’objets.
+    hp: CAR_MAX_HP,
+    maxHp: CAR_MAX_HP,
+    ammo: 0,
+    inventory: {},
+    shieldMs: 0,
+    eliminated: false,
+    lastActionAt: 0,
+    lastRamAt: 0,
+    botActionAt: 0,
   };
 }
 
@@ -407,6 +450,84 @@ function sanitizeInput(input) {
     throttle: clamp(Number.isFinite(throttle) ? throttle : 0, 0, 1),
     brake: clamp(Number.isFinite(brake) ? brake : 0, 0, 1),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Course à la mort : dégâts, objets, pièges et projectiles
+// ---------------------------------------------------------------------------
+
+function pushCombatEvent(race, event) {
+  if (!race.combat) return;
+  if (!Array.isArray(race.pendingEvents)) race.pendingEvents = [];
+  race.pendingEvents.push({ ...event, t: Math.round(race.elapsedMs ?? 0) });
+}
+
+function shieldActive(car) {
+  return (car.shieldMs ?? 0) > 0;
+}
+
+/**
+ * Inflige des dégâts à un véhicule. Un bouclier actif absorbe la majeure
+ * partie du choc ; à zéro points de vie le véhicule est détruit et éliminé
+ * de la manche, même s’il n’est pas dernier au classement.
+ */
+function damageCar(car, amount, race) {
+  if (!race?.combat || car.finished || car.eliminated) return 0;
+  let applied = Math.max(1, Math.round(amount));
+  if (shieldActive(car)) {
+    applied = Math.max(1, Math.round(amount * (1 - SHIELD_REDUCTION)));
+  }
+  car.hp = Math.max(0, (car.hp ?? CAR_MAX_HP) - applied);
+  if (car.hp <= 0) {
+    car.eliminated = true;
+    car.speed = 0;
+    pushCombatEvent(race, {
+      type: 'destroy',
+      targetId: car.racerId,
+      distance: Math.round((car.startOffset + car.traveled) * 10) / 10,
+      lateral: Math.round(car.lateral * 10) / 10,
+    });
+  }
+  return applied;
+}
+
+function inventoryCount(car) {
+  return Object.values(car.inventory ?? {}).reduce((sum, count) => sum + count, 0);
+}
+
+function takeItem(car, item) {
+  const count = car.inventory?.[item] ?? 0;
+  if (count <= 0) return false;
+  if (count === 1) delete car.inventory[item];
+  else car.inventory[item] = count - 1;
+  return true;
+}
+
+/** Caisses d’objets réparties le long de la piste, tirées au sort. */
+function spawnPickups(track, totalDistance, count = PICKUP_COUNT) {
+  const half = track.width / 2;
+  const random = typeof raceRandom === 'function' ? raceRandom : Math.random;
+  const pickups = [];
+  for (let index = 0; index < count; index += 1) {
+    const base = 60 + ((totalDistance - 130) * index) / count;
+    const distance = base + (random() * 0.8 + 0.1) * ((totalDistance - 130) / count);
+    const lateral = (random() * 2 - 1) * Math.max(1.5, half - 4);
+    pickups.push({
+      id: `pk_${index}_${Math.floor(random() * 1e6).toString(36)}`,
+      item: ITEMS[Math.floor(random() * ITEMS.length)],
+      distance: Math.round(distance * 10) / 10,
+      lateral: Math.round(lateral * 10) / 10,
+      taken: false,
+    });
+  }
+  return pickups;
+}
+
+// Horloge interchangeable pour les tirages au sort (tests déterministes).
+let raceRandom = Math.random;
+
+function setRaceRandom(fn) {
+  raceRandom = typeof fn === 'function' ? fn : Math.random;
 }
 
 function botInput(car, race, elapsedSeconds) {
@@ -494,9 +615,12 @@ function stepCar(car, dt, race) {
   }
 }
 
-/** Classement courant : arrivés d'abord, puis distance parcourue. */
+/** Classement courant : détruits en dernier, puis arrivés, puis distance. */
 function rankCars(cars) {
   return [...cars].sort((a, b) => {
+    const outA = Boolean(a.eliminated);
+    const outB = Boolean(b.eliminated);
+    if (outA !== outB) return outA ? 1 : -1;
     if (a.finished && b.finished) {
       return (a.finishTime ?? 0) - (b.finishTime ?? 0);
     }
@@ -995,6 +1119,8 @@ class RacingManager {
 
     const track = getTrack(state.trackId);
     const now = this.clock();
+    const combat = track.discipline === 'f1';
+    const totalDistance = state.laps * track.length;
     const race = {
       number: state.stage + 1,
       name: roundName(state.stage),
@@ -1006,7 +1132,14 @@ class RacingManager {
       track,
       trackId: track.id,
       laps: state.laps,
-      totalDistance: state.laps * track.length,
+      totalDistance,
+      // Décor post-apocalyptique tiré au sort pour chaque manche.
+      environment: ENVIRONMENTS[Math.floor(raceRandom() * ENVIRONMENTS.length)],
+      combat,
+      pickups: combat ? spawnPickups(track, totalDistance) : [],
+      traps: [],
+      projectiles: [],
+      pendingEvents: [],
       cars: participants.map((racer, slot) => createCar({ racer, slot, track })),
       finishOrder: [],
       firstFinishAt: null,
@@ -1060,6 +1193,8 @@ class RacingManager {
         serverTime: this.clock(),
         countdownMs: Math.max(0, race.startAt - this.clock()),
         laps: race.laps,
+        environment: race.environment ?? null,
+        combat: Boolean(race.combat),
         track: publicTrack(race.track, race.laps),
         roster: race.cars.map((car) => rosterEntry(car)),
       },
@@ -1078,6 +1213,8 @@ class RacingManager {
       serverTime: this.clock(),
       countdownMs: Math.max(0, race.startAt - this.clock()),
       laps: race.laps,
+      environment: race.environment ?? null,
+      combat: Boolean(race.combat),
       track: publicTrack(race.track, race.laps),
       roster: race.cars.map((car) => rosterEntry(car)),
     };
@@ -1101,6 +1238,32 @@ class RacingManager {
       elapsedMs: race.elapsedMs,
       laps: race.laps,
       trackLength: race.track.length,
+      environment: race.environment ?? null,
+      combat: Boolean(race.combat),
+      pickups: race.combat
+        ? race.pickups
+            .filter((pickup) => !pickup.taken)
+            .map(({ id, item, distance, lateral }) => ({ id, item, distance, lateral }))
+        : [],
+      traps: race.combat
+        ? race.traps.map(({ id, kind, distance, lateral, owner }) => ({
+            id,
+            kind,
+            distance,
+            lateral,
+            owner,
+          }))
+        : [],
+      projectiles: race.combat
+        ? race.projectiles.map(({ id, kind, distance, lateral, owner, speed }) => ({
+            id,
+            kind,
+            distance,
+            lateral,
+            owner,
+            speed: Math.round(speed * 10) / 10,
+          }))
+        : [],
       cars: ranked.map((car) => ({
         racerId: car.racerId,
         userId: car.userId,
@@ -1120,6 +1283,12 @@ class RacingManager {
         finishTime: car.finishTime,
         dnf: car.dnf,
         disconnected: car.disconnected,
+        hp: car.hp ?? CAR_MAX_HP,
+        maxHp: car.maxHp ?? CAR_MAX_HP,
+        ammo: car.ammo ?? 0,
+        inventory: { ...(car.inventory ?? {}) },
+        shieldMs: Math.round(car.shieldMs ?? 0),
+        eliminated: Boolean(car.eliminated),
       })),
       finishedCount: race.cars.filter((car) => car.finished).length,
       totalCars: race.cars.length,
@@ -1159,6 +1328,337 @@ class RacingManager {
     if (car) car.disconnected = true;
   }
 
+  // ------------------------------------------------------ Course à la mort
+
+  /** Diffuse les événements de combat accumulés pendant le tick. */
+  _flushCombat(state) {
+    const race = state.race;
+    if (!race || !Array.isArray(race.pendingEvents) || race.pendingEvents.length === 0) {
+      return;
+    }
+    const events = race.pendingEvents;
+    race.pendingEvents = [];
+    for (const event of events) {
+      this.broadcast(state.id, 'racing_combat', { tournamentId: state.id, ...event });
+    }
+  }
+
+  /** Ramassage des caisses d’objets posées sur la trajectoire. */
+  _collectPickups(race) {
+    for (const car of race.cars) {
+      if (car.finished || car.eliminated) continue;
+      const distance = car.startOffset + car.traveled;
+      for (const pickup of race.pickups) {
+        if (pickup.taken) continue;
+        if (Math.abs(pickup.distance - distance) > 3.5) continue;
+        if (Math.abs(pickup.lateral - car.lateral) > 2.4) continue;
+        if (pickup.item === 'gun') {
+          if ((car.ammo ?? 0) >= GUN_AMMO_MAX) continue;
+          car.ammo = Math.min(GUN_AMMO_MAX, (car.ammo ?? 0) + GUN_AMMO_MAX);
+        } else {
+          if (inventoryCount(car) >= INVENTORY_CAPACITY) continue;
+          car.inventory = car.inventory ?? {};
+          car.inventory[pickup.item] = (car.inventory[pickup.item] ?? 0) + 1;
+        }
+        pickup.taken = true;
+        pushCombatEvent(race, {
+          type: 'pickup',
+          racerId: car.racerId,
+          item: pickup.item,
+          pickupId: pickup.id,
+          distance: pickup.distance,
+          lateral: pickup.lateral,
+        });
+      }
+    }
+  }
+
+  /** Avance les boucliers, roquettes, pièges et chocs d’un pas de temps. */
+  _stepCombat(race, dt) {
+    const ms = dt * 1000;
+    const cars = race.cars;
+
+    for (const car of cars) {
+      if (car.shieldMs > 0) car.shieldMs = Math.max(0, car.shieldMs - ms);
+    }
+
+    // Roquettes : le long de la piste, le premier véhicule traversé est touché.
+    for (const projectile of race.projectiles) {
+      projectile.distance += projectile.speed * dt;
+      projectile.ttl -= ms;
+      for (const car of cars) {
+        if (car.racerId === projectile.owner || car.finished || car.eliminated) continue;
+        const distance = car.startOffset + car.traveled;
+        if (
+          Math.abs(distance - projectile.distance) >= 4 ||
+          Math.abs(car.lateral - projectile.lateral) >= 3
+        ) {
+          continue;
+        }
+        const applied = damageCar(car, ROCKET_DAMAGE, race);
+        pushCombatEvent(race, {
+          type: 'hit',
+          weapon: 'rocket',
+          racerId: projectile.owner,
+          targetId: car.racerId,
+          damage: applied,
+          distance: Math.round(distance * 10) / 10,
+          lateral: Math.round(car.lateral * 10) / 10,
+        });
+        projectile.ttl = 0;
+        break;
+      }
+    }
+    race.projectiles = race.projectiles.filter(
+      (projectile) => projectile.ttl > 0 && projectile.distance < race.totalDistance + 40,
+    );
+
+    // Pièges déposés : clous et bombes sous le passage des adversaires.
+    for (const trap of race.traps) {
+      trap.ttl -= ms;
+      trap.armMs -= ms;
+      if (trap.armMs > 0 || trap.ttl <= 0) continue;
+      for (const car of cars) {
+        if (car.racerId === trap.owner || car.finished || car.eliminated) continue;
+        const distance = car.startOffset + car.traveled;
+        if (Math.abs(distance - trap.distance) > 3) continue;
+        if (Math.abs(car.lateral - trap.lateral) > 2.6) continue;
+        const applied = damageCar(
+          car,
+          trap.kind === 'bomb' ? BOMB_DAMAGE : NAILS_DAMAGE,
+          race,
+        );
+        car.speed *= trap.kind === 'bomb' ? 0.55 : 0.4;
+        pushCombatEvent(race, {
+          type: trap.kind === 'bomb' ? 'explode' : 'hit',
+          weapon: trap.kind,
+          racerId: trap.owner,
+          targetId: car.racerId,
+          damage: applied,
+          distance: Math.round(distance * 10) / 10,
+          lateral: Math.round(car.lateral * 10) / 10,
+        });
+        trap.ttl = 0;
+        break;
+      }
+    }
+    race.traps = race.traps.filter((trap) => trap.ttl > 0);
+
+    // Chocs entre véhicules blindés : séparation + dégâts espacés dans le temps.
+    for (let i = 0; i < cars.length; i += 1) {
+      const a = cars[i];
+      if (a.finished || a.eliminated) continue;
+      const distanceA = a.startOffset + a.traveled;
+      for (let j = i + 1; j < cars.length; j += 1) {
+        const b = cars[j];
+        if (b.finished || b.eliminated) continue;
+        const distanceB = b.startOffset + b.traveled;
+        if (Math.abs(distanceA - distanceB) > 4.2) continue;
+        if (Math.abs(a.lateral - b.lateral) > 2) continue;
+        const push = a.lateral <= b.lateral ? -0.45 : 0.45;
+        a.lateral += push;
+        b.lateral -= push;
+        a.speed *= 0.94;
+        b.speed *= 0.94;
+        const lastRam = Math.max(a.lastRamAt ?? 0, b.lastRamAt ?? 0);
+        if (race.elapsedMs - lastRam < RAM_COOLDOWN_MS) continue;
+        a.lastRamAt = race.elapsedMs;
+        b.lastRamAt = race.elapsedMs;
+        const closing = Math.abs(a.speed - b.speed);
+        const amount = Math.min(RAM_DAMAGE_MAX, Math.max(4, closing * 1.6));
+        const appliedA = damageCar(a, amount, race);
+        const appliedB = damageCar(b, amount, race);
+        pushCombatEvent(race, {
+          type: 'ram',
+          racerId: a.racerId,
+          targetId: b.racerId,
+          damage: appliedA + appliedB,
+          distance: Math.round(distanceA * 10) / 10,
+          lateral: Math.round(a.lateral * 10) / 10,
+        });
+      }
+    }
+  }
+
+  /**
+   * Utilise un objet du véhicule (tir, dépôt de piège, soin, bouclier).
+   * Partagé entre pilotes humains et IA ; valide l’inventaire à chaque appel.
+   */
+  _useItem(race, car, kind) {
+    const distance = car.startOffset + car.traveled;
+
+    if (kind === 'gun') {
+      if ((car.ammo ?? 0) <= 0) {
+        throw new ApiError('no_ammo', 'Chargeur vide : ramassez des munitions', 409);
+      }
+      const targets = [];
+      for (const other of race.cars) {
+        if (other === car || other.finished || other.eliminated) continue;
+        const gap = other.startOffset + other.traveled - distance;
+        if (gap <= 0 || gap > GUN_RANGE) continue;
+        if (Math.abs(other.lateral - car.lateral) > GUN_LATERAL) continue;
+        targets.push({ other, gap });
+      }
+      targets.sort((left, right) => left.gap - right.gap);
+      const target = targets[0];
+      if (!target) {
+        throw new ApiError('no_target', 'Aucune cible dans le viseur', 409);
+      }
+      car.ammo -= 1;
+      const applied = damageCar(target.other, GUN_DAMAGE, race);
+      pushCombatEvent(race, {
+        type: 'hit',
+        weapon: 'gun',
+        racerId: car.racerId,
+        targetId: target.other.racerId,
+        damage: applied,
+        distance: Math.round((target.other.startOffset + target.other.traveled) * 10) / 10,
+        lateral: Math.round(target.other.lateral * 10) / 10,
+      });
+      return { item: 'gun', ammo: car.ammo };
+    }
+
+    if (!takeItem(car, kind)) {
+      throw new ApiError('no_item', 'Vous n’avez pas cet objet', 409);
+    }
+
+    if (kind === 'shield') {
+      car.shieldMs = SHIELD_MS;
+      pushCombatEvent(race, { type: 'shield', racerId: car.racerId });
+      return { item: kind, shieldMs: SHIELD_MS };
+    }
+
+    if (kind === 'heal') {
+      const before = car.hp ?? CAR_MAX_HP;
+      car.hp = Math.min(car.maxHp ?? CAR_MAX_HP, before + HEAL_AMOUNT);
+      pushCombatEvent(race, {
+        type: 'heal',
+        racerId: car.racerId,
+        healed: car.hp - before,
+        distance: Math.round(distance * 10) / 10,
+        lateral: Math.round(car.lateral * 10) / 10,
+      });
+      return { item: kind, hp: car.hp };
+    }
+
+    if (kind === 'nails' || kind === 'bomb') {
+      race.traps.push({
+        id: `tr_${Math.floor(raceRandom() * 1e6).toString(36)}`,
+        kind,
+        distance: Math.round((distance - (kind === 'bomb' ? 5 : 6)) * 10) / 10,
+        lateral: Math.round(car.lateral * 10) / 10,
+        owner: car.racerId,
+        armMs: TRAP_ARM_MS,
+        ttl: kind === 'bomb' ? BOMB_TTL_MS : NAILS_TTL_MS,
+      });
+      pushCombatEvent(race, {
+        type: 'drop',
+        weapon: kind,
+        racerId: car.racerId,
+        distance: Math.round(distance * 10) / 10,
+        lateral: Math.round(car.lateral * 10) / 10,
+      });
+      return { item: kind };
+    }
+
+    if (kind === 'rocket') {
+      race.projectiles.push({
+        id: `pj_${Math.floor(raceRandom() * 1e6).toString(36)}`,
+        kind: 'rocket',
+        distance: Math.round((distance + 4) * 10) / 10,
+        lateral: Math.round(car.lateral * 10) / 10,
+        owner: car.racerId,
+        speed: Math.max(car.speed, 18) + ROCKET_SPEED_BONUS,
+        ttl: ROCKET_TTL_MS,
+      });
+      pushCombatEvent(race, {
+        type: 'fire',
+        weapon: 'rocket',
+        racerId: car.racerId,
+        distance: Math.round(distance * 10) / 10,
+        lateral: Math.round(car.lateral * 10) / 10,
+      });
+      return { item: kind };
+    }
+
+    throw new ApiError('unknown_item', 'Objet inconnu', 400);
+  }
+
+  /** Commande d’armement envoyée par un pilote humain. */
+  performAction(id, userId, action) {
+    const state = this.get(id);
+    const race = state.race;
+    if (!race || race.status !== 'racing') {
+      throw new ApiError('race_not_running', 'Aucune course en cours', 409);
+    }
+    if (!race.combat) {
+      throw new ApiError('no_combat', 'Course classique : aucun armement', 409);
+    }
+    const car = race.cars.find(
+      (candidate) => candidate.userId === userId && !candidate.bot,
+    );
+    if (!car) {
+      throw new ApiError('not_a_driver', 'Vous ne pilotez pas dans cette manche', 403);
+    }
+    if (car.finished || car.eliminated) {
+      throw new ApiError('car_out', 'Votre véhicule ne peut plus agir', 409);
+    }
+    const kind = String(action ?? '');
+    if (!ITEMS.includes(kind)) {
+      throw new ApiError('unknown_item', 'Objet inconnu', 400);
+    }
+    const now = this.clock();
+    if (now - (car.lastActionAt ?? 0) < ACTION_COOLDOWN_MS) {
+      throw new ApiError('action_cooldown', 'Patientez un instant', 429);
+    }
+    const result = this._useItem(race, car, kind);
+    car.lastActionAt = now;
+    this._flushCombat(state);
+    return result;
+  }
+
+  /** Les IA consomment leurs objets avec prudence (une fois toutes les ~2 s). */
+  _botCombat(race) {
+    for (const car of race.cars) {
+      if (!car.bot || car.finished || car.eliminated) continue;
+      if (race.elapsedMs - (car.botActionAt ?? 0) < BOT_ACTION_MS) continue;
+      const distance = car.startOffset + car.traveled;
+      let ahead = null;
+      let behindGap = Infinity;
+      for (const enemy of race.cars) {
+        if (enemy === car || enemy.finished || enemy.eliminated) continue;
+        const gap = enemy.startOffset + enemy.traveled - distance;
+        const lateral = Math.abs(enemy.lateral - car.lateral);
+        if (gap > 0 && gap < 55 && lateral < 5 && (!ahead || gap < ahead.gap)) {
+          ahead = { gap };
+        }
+        if (gap < 0 && -gap < 30 && lateral < 4) {
+          behindGap = Math.min(behindGap, -gap);
+        }
+      }
+      let used = null;
+      if (car.hp < 45 && (car.inventory?.heal ?? 0) > 0) used = 'heal';
+      else if (car.hp < 60 && (car.inventory?.shield ?? 0) > 0 && car.shieldMs <= 0) {
+        used = 'shield';
+      } else if (ahead && ahead.gap < 45 && (car.ammo ?? 0) > 0 && raceRandom() < 0.7) {
+        used = 'gun';
+      } else if (ahead && ahead.gap < 60 && (car.inventory?.rocket ?? 0) > 0 && raceRandom() < 0.6) {
+        used = 'rocket';
+      } else if (behindGap < 30 && (car.inventory?.nails ?? 0) > 0 && raceRandom() < 0.6) {
+        used = 'nails';
+      } else if (behindGap < 25 && (car.inventory?.bomb ?? 0) > 0 && raceRandom() < 0.5) {
+        used = 'bomb';
+      }
+      if (!used) continue;
+      car.botActionAt = race.elapsedMs;
+      try {
+        this._useItem(race, car, used);
+      } catch (_) {
+        // Cible perdue ou objet épuisé : l’IA réessaiera au prochain tour.
+      }
+    }
+  }
+
   async tick(id) {
     const state = this.get(id);
     const race = state.race;
@@ -1191,7 +1691,7 @@ class RacingManager {
     const dt = this.tickMs / 1000;
 
     for (const car of race.cars) {
-      if (car.finished) continue;
+      if (car.finished || car.eliminated) continue;
       if (!car.bot && now - car.lastInputAt > 1_500) {
         car.input = neutralInput();
         car.disconnected = true;
@@ -1199,7 +1699,14 @@ class RacingManager {
       stepCar(car, dt, race);
     }
 
-    const allFinished = race.cars.every((car) => car.finished);
+    if (race.combat) {
+      this._stepCombat(race, dt);
+      this._collectPickups(race);
+      this._botCombat(race);
+      this._flushCombat(state);
+    }
+
+    const allFinished = race.cars.every((car) => car.finished || car.eliminated);
     const graceOver =
       race.firstFinishAt !== null && race.elapsedMs >= race.firstFinishAt + this.finishGraceMs;
     const timeout = race.elapsedMs >= this.raceTimeoutMs;
@@ -1247,6 +1754,7 @@ class RacingManager {
       finished: car.finished,
       finishTimeMs: car.finishTime,
       bestDistance: carDistance(car),
+      eliminated: Boolean(car.eliminated),
       qualified: qualifiedIds.includes(car.racerId),
     }));
 
@@ -1406,6 +1914,11 @@ module.exports = {
   FIELD_SIZE,
   MIN_LAPS,
   MAX_LAPS,
+  CAR_MAX_HP,
+  GUN_AMMO_MAX,
+  INVENTORY_CAPACITY,
+  ITEMS,
+  ENVIRONMENTS,
   VEHICLES,
   vehiclesFor,
   TRACKS,
@@ -1419,5 +1932,8 @@ module.exports = {
   stepCar,
   createCar,
   vehicleStats,
+  damageCar,
+  spawnPickups,
+  setRaceRandom,
   createRacingPersistence,
 };
