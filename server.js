@@ -9,6 +9,7 @@
 // racine, pour que les anciennes versions de l'application qui appellent
 // /wallet/... continuent de recevoir une vraie réponse au lieu d'un 404.
 
+const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const express = require('express');
@@ -16,20 +17,16 @@ const { Server } = require('socket.io');
 
 const { createStore } = require('./src/store');
 const { createApi } = require('./src/api');
+const { createCors } = require('./src/cors');
+const { createRateLimiter } = require('./src/rate_limit');
 const { createSmsSenderFromEnv } = require('./src/sms');
 const { createEmailSenderFromEnv } = require('./src/email');
 const { createFirebaseFromEnv } = require('./src/firebase_auth');
 const { AviatorEngine, createAviatorRunner } = require('./src/aviator');
+const { createAviatorRealtime } = require('./src/aviator_realtime');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
-const {
-  createRacingManager,
-  racingRoom,
-} = require('./src/racing');
-const { createRacingApi } = require('./src/racing_api');
-const { attachRacingRealtime } = require('./src/racing_realtime');
-const { attachFootballRealtime } = require('./src/football_realtime');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
@@ -55,6 +52,13 @@ async function buildServer(options = {}) {
     aviator: aviatorOptions = {},
     firebase = undefined,
     firebasePublicConfig = undefined,
+    // Origines autorisées pour le web (voir src/cors.js). « * » par défaut.
+    corsOrigins = process.env.CORS_ORIGINS ?? '*',
+    // Limitation de débit des routes /api. `false` la désactive, un objet
+    // `{ windowMs, max }` la configure (tests et déploiements dédiés).
+    rateLimit = undefined,
+    // Build Flutter web servi à la racine s'il existe (backend/public).
+    webAppDir = process.env.WEB_APP_DIR ?? path.join(__dirname, 'public'),
   } = options;
 
   // Le code ne revient jamais à l'application joueur.
@@ -93,6 +97,17 @@ async function buildServer(options = {}) {
   });
 
   const app = express();
+  // CORS d'abord : les en-têtes Access-Control-* doivent être posés avant les
+  // routes (y compris les réponses d'erreur) et les préflights OPTIONS
+  // reçoivent une réponse immédiate.
+  const cors = createCors(corsOrigins);
+  app.use(cors.middleware);
+  // Limitation de débit des appels API. Elle est posée avant les parseurs
+  // JSON pour qu'un corps volumineux ne soit jamais analysé au-delà du quota.
+  // Les fichiers du build web (assets, CanvasKit) ne sont pas comptés.
+  const apiRateLimit =
+    rateLimit === false ? null : createRateLimiter(rateLimit ?? {});
+  if (apiRateLimit) app.use('/api', apiRateLimit);
   // Les pièces KYC peuvent être des photos volumineuses : limite dédiée,
   // appliquée avant le parseur JSON global (32 Ko) qui les rejetterait.
   app.use(['/api/kyc', '/kyc'], express.json({ limit: '6mb' }));
@@ -101,9 +116,22 @@ async function buildServer(options = {}) {
   // Aviator tourne en continu : une manche d'attente, un vol, un crash, puis
   // la manche suivante. Le moteur ne touche jamais au portefeuille lui-même.
   const aviatorEngine = new AviatorEngine({ ...aviatorOptions });
+  // Créé dès que Socket.IO est disponible ; le runner et l'API le préviennent
+  // sans jamais dépendre de lui (le jeu continue si la diffusion échoue).
+  let aviatorRealtime = null;
   const aviatorRunner = createAviatorRunner({
     engine: aviatorEngine,
     store,
+    onEvents: (events) => {
+      const reason = events.crashed
+        ? 'crash'
+        : events.newRound
+          ? 'new_round'
+          : events.startedFlight
+            ? 'flight'
+            : 'auto_cashout';
+      aviatorRealtime?.publish({ reason });
+    },
   });
 
   const api = createApi({
@@ -115,6 +143,7 @@ async function buildServer(options = {}) {
     exposeCodes: testCodeExposure,
     devCodes: testCodeExposure,
     aviator: aviatorEngine,
+    notifyAviator: (payload) => aviatorRealtime?.publish(payload),
     firebase: firebaseVerifier,
     firebasePublicConfig: firebaseConfig,
   });
@@ -153,48 +182,43 @@ async function buildServer(options = {}) {
   app.use('/api', gamesApi);
   app.use('/', gamesApi);
 
-  // Compétitions de course 3D (F1 / MotoGP). Le gestionnaire diffuse ses
-  // instantanés vers la salle Socket.IO de la compétition.
-  let ioRef = null;
-  const racing = createRacingManager({
-    store,
-    broadcast: (tournamentId, event, payload) => {
-      if (ioRef) ioRef.to(racingRoom(tournamentId)).emit(event, payload);
-    },
-  });
-  await racing.init();
-
-  const racingApi = createRacingApi({
-    racing,
-    store,
-    adminToken,
-  });
-  app.use('/api', racingApi);
-  app.use('/', racingApi);
-
-  // Client 3D WebGL servi par le backend : il peut être mis à jour sans
-  // reconstruire l'APK, et il se connecte au même hôte que l'API.
-  app.use(
-    '/game',
-    express.static(path.join(__dirname, 'game'), {
-      etag: true,
-      maxAge: '5m',
-      setHeaders: (res, filePath) => {
-        // Les fichiers du football en ligne évoluent souvent : on force la
-        // revalidation pour que la WebView charge immédiatement la nouvelle
-        // version (protocole autoritaire, règles, HUD…).
-        const normalized = filePath.replace(/\\/g, '/');
-        if (normalized.endsWith('index.html') || normalized.includes('/football/')) {
-          res.setHeader('Cache-Control', 'no-cache');
-        }
-      },
-    }),
-  );
-
-  // Démarre Aviator une fois les routes montées : les premières écritures en
-  // base ont lieu immédiatement, sans attendre la première connexion.
-  await aviatorRunner.boot();
-  aviatorRunner.start();
+  // Application web Flutter : si le dossier contient index.html, il est servi
+  // à la racine. Le web et l'API partagent alors la même origine (pas de CORS
+  // à configurer). Sans dossier, le comportement reste inchangé : l'API seule.
+  const webRoot =
+    webAppDir && fs.existsSync(path.join(webAppDir, 'index.html'))
+      ? webAppDir
+      : null;
+  if (webRoot) {
+    // Les fichiers qui changent à chaque déploiement ne doivent pas rester en
+    // cache ; les assets versionnés peuvent l'être librement.
+    const noCache = new Set([
+      'index.html',
+      'flutter_bootstrap.js',
+      'flutter_service_worker.js',
+      'manifest.json',
+      'version.json',
+    ]);
+    app.use(
+      express.static(webRoot, {
+        index: 'index.html',
+        setHeaders(res, filePath) {
+          if (noCache.has(path.basename(filePath))) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+    // Repli des adresses propres (/settings, /games/...) : seules les
+    // navigations de page (Accept: text/html) reçoivent index.html. Une route
+    // d'API inconnue reste un 404 JSON, jamais une page HTML.
+    app.get(/^\/(?!api(?:\/|$)).*/, (req, res, next) => {
+      const accept = String(req.headers.accept || '');
+      if (!accept.includes('text/html')) return next();
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(webRoot, 'index.html'));
+    });
+  }
 
   app.use((req, res) => {
     res.status(404).json({ success: false, error: 'Route inconnue', code: 'not_found' });
@@ -203,11 +227,14 @@ async function buildServer(options = {}) {
   const server = http.createServer(app);
   const io = new Server(server, {
     cors: {
-      origin: '*',
+      origin: cors.socketOrigin,
       methods: ['GET', 'POST'],
+      allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
     },
+    // Les navigateurs n'imposent pas le CORS aux WebSockets : on vérifie
+    // aussi Origin à la poignée de main quand CORS_ORIGINS est restreint.
+    allowRequest: cors.allowRequest,
   });
-  ioRef = io;
 
   // Chaque action de jeu exige un joueur authentifié. Le jeton est vérifié à
   // la connexion ; l'identifiant envoyé par le client n'est jamais cru.
@@ -218,16 +245,25 @@ async function buildServer(options = {}) {
     disconnectGraceMs: DISCONNECT_GRACE_MS,
   });
 
-  const racingRealtime = attachRacingRealtime({ io, racing });
-  const footballRealtime = attachFootballRealtime({ io });
+  // Abonnement Aviator : salle commune, état personnalisé (pari et solde).
+  aviatorRealtime = createAviatorRealtime({
+    io,
+    engine: aviatorEngine,
+    store,
+  });
+
+  // Démarre Aviator une fois les routes et la diffusion montées : les
+  // premières écritures en base ont lieu immédiatement, sans attendre la
+  // première connexion, et chaque transition est déjà diffusée.
+  await aviatorRunner.boot();
+  aviatorRunner.start();
 
   server.on('close', () => {
     aviatorRunner.dispose();
+    aviatorRealtime?.dispose();
     realtime.dispose();
-    racingRealtime.dispose();
-    footballRealtime.dispose();
-    racing.dispose();
     games.dispose();
+    apiRateLimit?.dispose();
   });
 
   return {
@@ -236,14 +272,17 @@ async function buildServer(options = {}) {
     io,
     store,
     games,
-    racing,
     aviator: aviatorEngine,
     aviatorRunner,
+    aviatorRealtime,
     kind,
     sms: smsSender,
     email: emailSender,
     smsLoginEnabled: allowSmsLogin,
     firebase: firebaseVerifier,
+    cors,
+    rateLimit: apiRateLimit,
+    webRoot,
   };
 }
 
@@ -297,6 +336,14 @@ async function start() {
 
   await new Promise((resolve) => built.server.listen(port, resolve));
   console.log(`WinnerLife backend à l'écoute sur le port ${port} (${built.kind})`);
+  if (built.webRoot) {
+    console.log(`[WEB] application web servie à la racine depuis ${built.webRoot}`);
+  } else {
+    console.log(
+      '[WEB] aucun build web dans backend/public : API seule. ' +
+        'Lancer build-web.bat pour servir aussi le site.',
+    );
+  }
   return built;
 }
 
