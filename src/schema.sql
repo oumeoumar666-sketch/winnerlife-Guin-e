@@ -1,4 +1,4 @@
--- Schéma WinnerLife — jeu de dames et tournois 32 joueurs.
+-- Schéma WinnerLife — échecs en ligne et tournois 32 joueurs.
 -- Compatible PostgreSQL (Render Postgres, Supabase, Neon, VPS…).
 --
 -- Les montants sont en francs guinéens (GNF), en entiers : aucune devise
@@ -73,13 +73,13 @@ create unique index if not exists transactions_deposit_reference_unique
   on transactions (reference)
   where kind = 'deposit' and reference is not null;
 
--- Paris de casino et de courses virtuelles. La ligne `transactions` garde le
+-- Paris de casino. La ligne `transactions` garde le
 -- mouvement net du portefeuille ; cette table garde le détail du tirage et la
 -- clé d'idempotence pour rejouer une réponse sans jamais redébiter.
 create table if not exists casino_bets (
   id                text primary key,
   user_id           text not null references users(id) on delete cascade,
-  game              text not null,           -- roulette | slots | racing
+  game              text not null,           -- roulette | slots
   stake_gnf         bigint not null check (stake_gnf > 0),
   payout_gnf        bigint not null default 0 check (payout_gnf >= 0),
   net_gnf           bigint not null,
@@ -141,7 +141,7 @@ create index if not exists aviator_bets_round_idx
 create table if not exists tournaments (
   id              text primary key,
   name            text not null,
-  game            text not null default 'draughts10',
+  game            text not null default 'chess',
   format          text not null default 'swiss',
   entry_fee_gnf   bigint not null default 0,
   max_players     int not null default 32,
@@ -168,7 +168,7 @@ create table if not exists tournament_entries (
 -- la pièce à conviction en cas de litige sur un résultat ou un prix.
 create table if not exists games (
   id            text primary key,
-  game          text not null default 'draughts10',
+  game          text not null default 'chess',
   white_user_id text,
   black_user_id text,
   result_status text not null,          -- whiteWins | blackWins | draw
@@ -183,16 +183,6 @@ create table if not exists games (
 
 create index if not exists games_white_idx on games (white_user_id, finished_at desc);
 create index if not exists games_black_idx on games (black_user_id, finished_at desc);
-
--- Compétitions de course 3D (F1 / MotoGP). L'état complet de la compétition
--- (manches, grille, résultats, champion) est conservé en JSONB : le serveur
--- reste l'autorité et peut reprendre après un redémarrage. Les soldes et les
--- prix restent dans les tables tournaments / transactions.
-create table if not exists racing_tournaments (
-  id          text primary key,
-  data        jsonb not null,
-  updated_at  timestamptz not null default now()
-);
 
 -- Dossiers de vérification d'identité (KYC). Un utilisateur peut soumettre un
 -- nouveau dossier après un refus ; l'historique complet est conservé.
@@ -272,7 +262,72 @@ create index if not exists admin_audit_action_idx
 create index if not exists admin_audit_target_idx
   on admin_audit_log (target_type, target_id, created_at desc);
 
--- Tournoi de dames par défaut, pour que l'app ait quelque chose à afficher.
+-- Paris sportifs football : matchs et cotes saisis manuellement par
+-- l'administration (aucun fournisseur externe). Les marchés sont activables
+-- par match (1X2, double chance, total de buts) ; cotes et ligne de buts sont
+-- figées sur chaque pari au moment de la mise. Les cotes sont stockées en
+-- millièmes entiers (1,85 → 1850) pour des gains sans flottant.
+create table if not exists football_matches (
+  id                      text primary key,
+  home_team               text not null,
+  away_team               text not null,
+  competition             text,
+  starts_at               timestamptz not null,
+  status                  text not null default 'open', -- open | closed | settled | cancelled
+  match_result_enabled    boolean not null default true,
+  double_chance_enabled   boolean not null default true,
+  totals_enabled          boolean not null default true,
+  totals_line_milli       int not null default 2500,
+  home_odds_milli         int,
+  draw_odds_milli         int,
+  away_odds_milli         int,
+  home_or_draw_odds_milli int,
+  home_or_away_odds_milli int,
+  draw_or_away_odds_milli int,
+  over_odds_milli         int,
+  under_odds_milli        int,
+  home_goals              int,
+  away_goals              int,
+  cancel_reason           text,
+  closed_at               timestamptz,
+  settled_at              timestamptz,
+  cancelled_at            timestamptz,
+  created_at              timestamptz not null default now(),
+  updated_at              timestamptz not null default now()
+);
+
+create index if not exists football_matches_status_idx
+  on football_matches (status, starts_at);
+
+create table if not exists football_bets (
+  id                    text primary key,
+  match_id              text not null references football_matches(id) on delete cascade,
+  user_id               text not null references users(id) on delete cascade,
+  market                text not null, -- matchResult | doubleChance | totals
+  selection             text not null,
+  selection_label       text not null,
+  odds_milli            int not null check (odds_milli >= 1010),
+  line_milli            int,
+  stake_gnf             bigint not null check (stake_gnf > 0),
+  status                text not null default 'pending', -- pending | won | lost | refunded
+  payout_gnf            bigint not null default 0 check (payout_gnf >= 0),
+  net_gnf               bigint not null default 0,
+  balance_after_gnf     bigint not null default 0 check (balance_after_gnf >= 0),
+  transaction_id        text references transactions(id),
+  payout_transaction_id text references transactions(id),
+  idempotency_key       text not null,
+  created_at            timestamptz not null default now(),
+  settled_at            timestamptz,
+  constraint football_bets_idempotency unique (user_id, idempotency_key)
+);
+
+create index if not exists football_bets_user_idx
+  on football_bets (user_id, created_at desc);
+
+create index if not exists football_bets_match_idx
+  on football_bets (match_id, status);
+
+-- Tournoi d'échecs par défaut, pour que l'app ait quelque chose à afficher.
 insert into tournaments (id, name, game, format, entry_fee_gnf, max_players, rounds, move_time_ms, status)
-values ('dames_tournoi_1', 'Dames 10×10 — Tournoi Pro', 'draughts10', 'swiss', 10000, 32, 5, 60000, 'open')
+values ('chess_tournoi_1', 'Échecs — Tournoi Pro', 'chess', 'swiss', 10000, 32, 5, 60000, 'open')
 on conflict (id) do nothing;

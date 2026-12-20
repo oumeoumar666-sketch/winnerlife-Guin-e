@@ -26,6 +26,9 @@ const MAX_CRASH_CENTS = 1_000_000; // 10 000×
 const MIN_AUTO_CASHOUT_CENTS = 101; // 1,01×
 const MAX_AUTO_CASHOUT_CENTS = 1_000_000; // 10 000×
 const HISTORY_LIMIT = 60;
+// Nombre de manches passées et de paris publiés dans chaque état.
+const PUBLISHED_HISTORY = 20;
+const PUBLISHED_BETS = 40;
 
 /** Multiplicateur (en centièmes) atteint après `elapsedMs` de vol. */
 function multiplierCentsAt(elapsedMs, growthPerSecond = GROWTH_PER_SECOND) {
@@ -184,6 +187,60 @@ class AviatorEngine {
     return this.current;
   }
 
+  /**
+   * Recharge l'historique public depuis la base au démarrage : les manches
+   * terminées avant un redémarrage restent visibles et vérifiables.
+   * Les entrées vides, invalides, non terminées ou déjà connues sont ignorées.
+   */
+  restoreHistory(rounds = []) {
+    const known = new Set(this.history.map((entry) => entry.roundId));
+    const incoming = [];
+    for (const round of Array.isArray(rounds) ? rounds : []) {
+      const roundId = String(round?.roundId ?? round?.id ?? '');
+      if (!roundId || known.has(roundId)) continue;
+      if (round.status && round.status !== 'crashed') continue;
+      const crashCents = Number(round?.crashCents);
+      const seed = round?.seed;
+      const seedHash = round?.seedHash ?? round?.seed_hash;
+      if (
+        !Number.isInteger(crashCents) ||
+        crashCents < MIN_CRASH_CENTS ||
+        crashCents > MAX_CRASH_CENTS
+      ) {
+        continue;
+      }
+      if (typeof seed !== 'string' || !seed) continue;
+      if (typeof seedHash !== 'string' || !seedHash) continue;
+      const rawAt = round?.crashedAt;
+      const crashedAt =
+        rawAt instanceof Date
+          ? rawAt.getTime()
+          : Number.isFinite(Number(rawAt))
+            ? Number(rawAt)
+            : 0;
+      known.add(roundId);
+      incoming.push({ roundId, seed, seedHash, crashCents, crashedAt });
+    }
+    if (incoming.length > 0) {
+      this.history = [...this.history, ...incoming]
+        .sort((a, b) => a.crashedAt - b.crashedAt)
+        .slice(-this.historyLimit);
+    }
+    return incoming.length;
+  }
+
+  _queueAutoCashout(bet, targetCents, events) {
+    bet.status = 'settling';
+    bet.cashoutCents = targetCents;
+    events.autoCashouts.push({
+      betId: bet.id,
+      userId: bet.userId,
+      stakeGNF: bet.stakeGNF,
+      cashoutCents: bet.cashoutCents,
+      payoutGNF: payoutFor(bet.stakeGNF, bet.cashoutCents),
+    });
+  }
+
   _findBetById(betId) {
     for (const bet of this.bets.values()) {
       if (bet.id === betId) return bet;
@@ -244,6 +301,21 @@ class AviatorEngine {
 
     if (round.status === 'flying') {
       if (now >= round.crashAt) {
+        // Le crash peut survenir entre deux ticks : tout encaissement
+        // automatique dont la cible est atteinte avant le crash (cible ≤
+        // point de crash) est honoré, puis les mises restantes sont perdues.
+        for (const bet of this.bets.values()) {
+          if (bet.status !== 'pending' || bet.autoCashoutCents == null) {
+            continue;
+          }
+          const targetCents = Math.min(
+            bet.autoCashoutCents,
+            maxCashoutCentsFor(bet.stakeGNF),
+          );
+          if (targetCents <= round.crashCents) {
+            this._queueAutoCashout(bet, targetCents, events);
+          }
+        }
         events.crashed = this._crash(round, round.crashAt);
       } else {
         const multiplierCents = Math.min(
@@ -259,15 +331,7 @@ class AviatorEngine {
             maxCashoutCentsFor(bet.stakeGNF),
           );
           if (targetCents <= multiplierCents) {
-            bet.status = 'settling';
-            bet.cashoutCents = targetCents;
-            events.autoCashouts.push({
-              betId: bet.id,
-              userId: bet.userId,
-              stakeGNF: bet.stakeGNF,
-              cashoutCents: bet.cashoutCents,
-              payoutGNF: payoutFor(bet.stakeGNF, bet.cashoutCents),
-            });
+            this._queueAutoCashout(bet, targetCents, events);
           }
         }
       }
@@ -371,7 +435,9 @@ class AviatorEngine {
       throw new ApiError('no_flight', 'La manche n’est pas en vol', 409);
     }
     if (now >= round.crashAt) {
-      this.tick(now);
+      // Ne pas appeler tick() ici : les transitions (crash, pertes, nouveaux
+      // encaissements automatiques) seraient consommées sans être persistées
+      // par le runner. Il s'en charge au prochain tick.
       throw new ApiError('round_crashed', 'L’avion s’est écrasé', 409);
     }
     const multiplierCents = Math.min(
@@ -438,6 +504,8 @@ class AviatorEngine {
           )
         : 100;
     const myBet = userId ? this.bets.get(userId) ?? null : null;
+    const bets = [...this.bets.values()];
+    const totalStakedGNF = bets.reduce((sum, bet) => sum + bet.stakeGNF, 0);
     return {
       phase: round.status,
       roundId: round.id,
@@ -451,6 +519,7 @@ class AviatorEngine {
           ? Math.max(0, round.waitingEndsAt - now)
           : 0,
       flightStartedAt: round.flightStartedAt,
+      crashedAt: crashed ? round.crashedAt : null,
       multiplierCents,
       multiplier: multiplierCents / 100,
       crashMultiplier: crashed ? round.crashCents / 100 : null,
@@ -460,7 +529,7 @@ class AviatorEngine {
         ? Math.max(0, round.crashedAt + this.crashedMs - now)
         : 0,
       history: this.history
-        .slice(-12)
+        .slice(-PUBLISHED_HISTORY)
         .reverse()
         .map((entry) => ({
           roundId: entry.roundId,
@@ -469,7 +538,9 @@ class AviatorEngine {
           seedHash: entry.seedHash,
           crashedAt: entry.crashedAt,
         })),
-      bets: [...this.bets.values()].slice(-16).map((bet) => this._publicBet(bet)),
+      playersCount: bets.length,
+      totalStakedGNF,
+      bets: bets.slice(-PUBLISHED_BETS).map((bet) => this._publicBet(bet)),
       myBet: myBet ? this._publicBet(myBet) : null,
     };
   }
@@ -495,6 +566,10 @@ function createAviatorRunner({
   store,
   intervalMs = 100,
   logger = console,
+  // Appelé après chaque tick ayant changé l'état public (départ, crash,
+  // manche suivante, encaissement automatique réglé). Sert à la diffusion
+  // temps réel ; une erreur du listener ne doit jamais bloquer le jeu.
+  onEvents = null,
 }) {
   let timer = null;
   let busy = false;
@@ -529,6 +604,14 @@ function createAviatorRunner({
       warn(error, 'clôture des manches interrompues');
     }
     try {
+      if (typeof store.recentAviatorRounds === 'function') {
+        const rounds = await store.recentAviatorRounds(engine.historyLimit);
+        engine.restoreHistory(rounds);
+      }
+    } catch (error) {
+      warn(error, 'reprise de l’historique');
+    }
+    try {
       await store.createAviatorRound(engine.current);
     } catch (error) {
       warn(error, 'création de la première manche');
@@ -550,6 +633,28 @@ function createAviatorRunner({
           warn(error, 'départ de vol');
         }
       }
+      // Les encaissements automatiques passent avant l'enregistrement du
+      // crash : quand le crash survient entre deux ticks, ils ont été
+      // déclenchés au tick même et doivent être crédités avant que
+      // loseAviatorBets ne perde les mises restantes.
+      const settledAutoCashouts = [];
+      for (const auto of events.autoCashouts) {
+        try {
+          const stored = await store.settleAviatorBet({
+            betId: auto.betId,
+            cashoutCents: auto.cashoutCents,
+            payoutGNF: auto.payoutGNF,
+          });
+          engine.confirmCashout(auto.betId);
+          settledAutoCashouts.push({
+            ...auto,
+            balanceGNF: stored?.balanceGNF ?? null,
+          });
+        } catch (error) {
+          engine.cancelCashout(auto.betId);
+          logger.error('[aviator] encaissement automatique :', error);
+        }
+      }
       if (events.crashed) {
         try {
           await store.recordAviatorCrash(events.crashed.roundId, {
@@ -561,24 +666,29 @@ function createAviatorRunner({
           warn(error, 'enregistrement du crash');
         }
       }
-      for (const auto of events.autoCashouts) {
-        try {
-          await store.settleAviatorBet({
-            betId: auto.betId,
-            cashoutCents: auto.cashoutCents,
-            payoutGNF: auto.payoutGNF,
-          });
-          engine.confirmCashout(auto.betId);
-        } catch (error) {
-          engine.cancelCashout(auto.betId);
-          logger.error('[aviator] encaissement automatique :', error);
-        }
-      }
       if (events.newRound) {
         try {
           await store.createAviatorRound(events.newRound);
         } catch (error) {
           warn(error, 'création de la manche suivante');
+        }
+      }
+      if (
+        typeof onEvents === 'function' &&
+        (events.startedFlight ||
+          events.crashed ||
+          events.newRound ||
+          settledAutoCashouts.length > 0)
+      ) {
+        try {
+          onEvents({
+            startedFlight: events.startedFlight,
+            crashed: events.crashed,
+            newRound: events.newRound,
+            autoCashouts: settledAutoCashouts,
+          });
+        } catch (error) {
+          logger.error('[aviator] diffusion :', error);
         }
       }
     } finally {
@@ -612,6 +722,8 @@ module.exports = {
   MAX_CRASH_CENTS,
   MIN_AUTO_CASHOUT_CENTS,
   MAX_AUTO_CASHOUT_CENTS,
+  PUBLISHED_HISTORY,
+  PUBLISHED_BETS,
   multiplierCentsAt,
   flightDurationMs,
   crashCentsFromUnit,

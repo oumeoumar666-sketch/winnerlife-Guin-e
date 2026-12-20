@@ -7,6 +7,7 @@
 const express = require('express');
 const { ApiError } = require('./store');
 const casino = require('./casino');
+const football = require('./football');
 const { toAutoCashoutCents } = require('./aviator');
 const { loginSmsMessage } = require('./sms');
 const {
@@ -198,10 +199,27 @@ function createApi({
   smsLoginEnabled = true,
   smsBlockedMessage = 'Connexion indisponible. Réessayez par e-mail.',
   aviator = null,
+  // Prévient la diffusion temps réel après une mise ou un encaissement.
+  // Facultatif : sans hub, l'API HTTP reste entièrement fonctionnelle.
+  notifyAviator = null,
   firebase = null,
   firebasePublicConfig = null,
 }) {
   const router = express.Router();
+
+  const announceAviator = (payload) => {
+    if (typeof notifyAviator !== 'function') return;
+    try {
+      const result = notifyAviator(payload);
+      if (result && typeof result.catch === 'function') {
+        result.catch((error) =>
+          console.error('[aviator] diffusion temps réel :', error),
+        );
+      }
+    } catch (error) {
+      console.error('[aviator] diffusion temps réel :', error);
+    }
+  };
 
   const requireAuth = async (req, res, next) => {
     try {
@@ -731,12 +749,7 @@ function createApi({
   router.get('/tournaments', async (req, res, next) => {
     try {
       const tournaments = await store.listTournaments();
-      // Les compétitions de course 3D ont leur propre arène : elles ne
-      // doivent pas apparaître dans la liste générique des tournois.
-      const visible = tournaments.filter(
-        (tournament) => !String(tournament.game ?? '').startsWith('racing_'),
-      );
-      res.json({ success: true, tournaments: visible.map(serializeTournament) });
+      res.json({ success: true, tournaments: tournaments.map(serializeTournament) });
     } catch (error) {
       next(error);
     }
@@ -773,7 +786,7 @@ function createApi({
     }
   });
 
-  // --- Casino et courses virtuelles --------------------------------------
+  // --- Casino -------------------------------------------------------------
 
   router.get('/casino/config', (req, res) => {
     res.json({
@@ -781,10 +794,6 @@ function createApi({
       ...casino.publicConfig(),
       aviator: aviator ? aviator.config : null,
     });
-  });
-
-  router.get('/casino/racing/events', (req, res) => {
-    res.json({ success: true, events: casino.listRacingEvents() });
   });
 
   router.post('/casino/roulette/bet', requireAuth, async (req, res, next) => {
@@ -812,23 +821,6 @@ function createApi({
         amountGNF: outcome.stakeGNF,
         payoutGNF: outcome.payoutGNF,
         game: 'slots',
-        details: outcome,
-        idempotencyKey: idempotencyKeyOf(req),
-      });
-      res.json(serializeCasinoBet(stored));
-    } catch (error) {
-      next(error);
-    }
-  });
-
-  router.post('/casino/racing/bet', requireAuth, async (req, res, next) => {
-    try {
-      const outcome = casino.playRace(req.body);
-      const stored = await store.placeCasinoBet({
-        userId: req.user.id,
-        amountGNF: outcome.stakeGNF,
-        payoutGNF: outcome.payoutGNF,
-        game: 'racing',
         details: outcome,
         idempotencyKey: idempotencyKeyOf(req),
       });
@@ -926,6 +918,9 @@ function createApi({
         // l'identifiant en mémoire sur celui de la base.
         placed.id = stored.bet.id;
       }
+      if (!stored.duplicated) {
+        announceAviator({ reason: 'bet', userId: req.user.id });
+      }
       res.json({
         success: true,
         bet: {
@@ -971,6 +966,9 @@ function createApi({
         payoutGNF: quote.payoutGNF,
       });
       aviator.confirmCashout(quote.betId);
+      if (!stored.duplicated) {
+        announceAviator({ reason: 'cashout', userId: req.user.id });
+      }
       res.json({
         success: true,
         duplicated: stored.duplicated,
@@ -988,6 +986,79 @@ function createApi({
       if (quote && !quote.duplicated) {
         aviator.cancelCashout(quote.betId);
       }
+      next(error);
+    }
+  });
+
+  // --- Paris sportifs football -------------------------------------------
+
+  router.get('/football/config', (req, res) => {
+    res.json({ success: true, ...football.publicConfig() });
+  });
+
+  router.get('/football/matches', async (req, res, next) => {
+    try {
+      const matches = await store.listFootballMatches({
+        status: req.query.status ?? null,
+        limit: req.query.limit,
+      });
+      res.json({
+        success: true,
+        matches: matches.map(football.serializeFootballMatch),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/football/matches/:id', async (req, res, next) => {
+    try {
+      const match = await store.getFootballMatch(req.params.id);
+      if (!match) {
+        throw new ApiError('match_not_found', 'Match inconnu', 404);
+      }
+      res.json({ success: true, match: football.serializeFootballMatch(match) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/football/bets/mine', requireAuth, async (req, res, next) => {
+    try {
+      const entries = await store.listFootballBetsByUser(req.user.id, {
+        limit: req.query.limit,
+      });
+      const balanceGNF = await store.getWallet(req.user.id);
+      res.json({
+        success: true,
+        bets: entries.map(({ bet, match }) =>
+          football.serializeFootballBet(bet, { match }),
+        ),
+        balanceGNF,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/football/bets', requireAuth, async (req, res, next) => {
+    try {
+      const stored = await store.placeFootballBet({
+        userId: req.user.id,
+        matchId: req.body?.matchId,
+        market: req.body?.market,
+        selection: req.body?.selection,
+        amountGNF: req.body?.amountGNF,
+        idempotencyKey: idempotencyKeyOf(req),
+      });
+      res.json({
+        success: true,
+        bet: football.serializeFootballBet(stored.bet),
+        match: football.serializeFootballMatch(stored.match),
+        newBalanceGNF: stored.balanceGNF,
+        duplicated: stored.duplicated,
+      });
+    } catch (error) {
       next(error);
     }
   });
@@ -1352,6 +1423,206 @@ function createApi({
       next(error);
     }
   });
+
+  // --- Administration : paris sportifs football ---------------------------
+
+  router.get('/admin/football/matches', requireAdmin, async (req, res, next) => {
+    try {
+      const matches = await store.listFootballMatches({
+        status: req.query.status ?? 'all',
+        limit: req.query.limit,
+      });
+      res.json({
+        success: true,
+        matches: matches.map(football.serializeFootballMatch),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post(
+    '/admin/football/matches',
+    requireAdmin,
+    auditAdmin('football.match.create', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const match = await store.createFootballMatch(req.body ?? {});
+        if (res.locals.audit) res.locals.audit.targetId = match.id;
+        await recordAudit(req, res, {
+          statusCode: 201,
+          details: {
+            homeTeam: match.homeTeam,
+            awayTeam: match.awayTeam,
+            startsAt: iso(match.startsAt),
+            markets: {
+              matchResult: match.markets.matchResult,
+              doubleChance: match.markets.doubleChance,
+              totals: match.markets.totals,
+            },
+          },
+        });
+        res.status(201).json({
+          success: true,
+          match: football.serializeFootballMatch(match),
+          message: 'Match créé',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.patch(
+    '/admin/football/matches/:id',
+    requireAdmin,
+    auditAdmin('football.match.update', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const match = await store.updateFootballMatch(
+          req.params.id,
+          req.body ?? {},
+        );
+        await recordAudit(req, res, {
+          details: {
+            fields: Object.keys(req.body ?? {}),
+            status: match.status,
+          },
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(match),
+          message: 'Match mis à jour',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.get(
+    '/admin/football/matches/:id/bets',
+    requireAdmin,
+    async (req, res, next) => {
+      try {
+        const match = await store.getFootballMatch(req.params.id);
+        if (!match) {
+          throw new ApiError('match_not_found', 'Match inconnu', 404);
+        }
+        const entries = await store.listFootballBetsByMatch(req.params.id, {
+          limit: req.query.limit,
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(match),
+          bets: entries.map(({ bet, displayName }) => ({
+            ...football.serializeFootballBet(bet),
+            displayName: displayName ?? null,
+          })),
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/football/matches/:id/close',
+    requireAdmin,
+    auditAdmin('football.match.close', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const result = await store.closeFootballMatch(req.params.id);
+        await recordAudit(req, res, {
+          details: {
+            status: result.match.status,
+            duplicated: result.duplicated,
+          },
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(result.match),
+          duplicated: result.duplicated,
+          message: result.duplicated
+            ? 'Match déjà clôturé'
+            : 'Match clôturé : paris fermés',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/football/matches/:id/settle',
+    requireAdmin,
+    auditAdmin('football.match.settle', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const result = await store.settleFootballMatch(req.params.id, {
+          homeGoals: req.body?.homeGoals,
+          awayGoals: req.body?.awayGoals,
+        });
+        await recordAudit(req, res, {
+          details: {
+            score: result.match.score,
+            settledBets: result.settledBets,
+            wonBets: result.wonBets,
+            lostBets: result.lostBets,
+            totalPaidGNF: result.totalPayoutGNF,
+            duplicated: result.duplicated,
+          },
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(result.match),
+          settledBets: result.settledBets,
+          wonBets: result.wonBets,
+          lostBets: result.lostBets,
+          totalPaidGNF: result.totalPayoutGNF,
+          duplicated: result.duplicated,
+          message: result.duplicated
+            ? 'Match déjà réglé avec ce score'
+            : 'Match réglé et gains crédités',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/football/matches/:id/cancel',
+    requireAdmin,
+    auditAdmin('football.match.cancel', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const result = await store.cancelFootballMatch(req.params.id, {
+          reason: req.body?.reason ?? null,
+        });
+        await recordAudit(req, res, {
+          details: {
+            refundedBets: result.refundedBets,
+            refundedGNF: result.refundedGNF,
+            duplicated: result.duplicated,
+            reason: result.match.cancelReason ?? null,
+          },
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(result.match),
+          refundedBets: result.refundedBets,
+          refundedGNF: result.refundedGNF,
+          duplicated: result.duplicated,
+          message: result.duplicated
+            ? 'Match déjà annulé'
+            : 'Match annulé et mises remboursées',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   // --- Administration : journal d'audit -----------------------------------
 

@@ -3,10 +3,10 @@
 // Parties en ligne autoritaires.
 //
 // Le principe est simple et non négociable : le client n'envoie qu'une
-// intention de coup (chemin aux dames, départ/arrivée aux échecs) ; c'est ce
-// module qui vérifie que le joueur est bien assis à la bonne place, que c'est
-// son tour, que le coup est légal, et que son temps n'est pas écoulé. Le client
-// ne reçoit jamais le droit de décider qui gagne.
+// intention de coup (départ/arrivée aux échecs, avec promotion éventuelle) ;
+// c'est ce module qui vérifie que le joueur est bien assis à la bonne place,
+// que c'est son tour, que le coup est légal, et que son temps n'est pas
+// écoulé. Le client ne reçoit jamais le droit de décider qui gagne.
 //
 // L'horloge est aussi côté serveur : un temps fixe par coup, matérialisé par
 // une échéance absolue (`deadlineAt`). Le minuteur n'est qu'une optimisation
@@ -16,25 +16,19 @@
 const crypto = require('node:crypto');
 
 const {
-  DraughtsGame,
+  ChessGame,
   REASON,
   STATUS,
   SIDE_WHITE,
   SIDE_BLACK,
   opponentOf,
-} = require('./draughts');
-const { ChessGame } = require('./chess');
+} = require('./chess');
 
 const GAME_TYPES = Object.freeze({
-  DRAUGHTS10: 'draughts10',
   CHESS: 'chess',
 });
 
 const ENGINE_FACTORIES = {
-  [GAME_TYPES.DRAUGHTS10]: {
-    create: () => DraughtsGame.initial(),
-    restore: (json) => DraughtsGame.fromJSON(json),
-  },
   [GAME_TYPES.CHESS]: {
     create: () => ChessGame.initial(),
     restore: (json) => ChessGame.fromJSON(json),
@@ -43,7 +37,7 @@ const ENGINE_FACTORIES = {
 
 function normalizeGameType(value) {
   if (value === undefined || value === null || value === '') {
-    return GAME_TYPES.DRAUGHTS10;
+    return GAME_TYPES.CHESS;
   }
   const type = String(value);
   return ENGINE_FACTORIES[type] ? type : null;
@@ -146,7 +140,7 @@ class GameManager {
 
   /** Crée une partie. Les deux joueurs peuvent être fournis d'emblée. */
   createGame({
-    gameType = GAME_TYPES.DRAUGHTS10,
+    gameType = GAME_TYPES.CHESS,
     whiteUserId = null,
     blackUserId = null,
     perMoveMs,
@@ -157,7 +151,7 @@ class GameManager {
   }
 
   _createSession({
-    gameType = GAME_TYPES.DRAUGHTS10,
+    gameType = GAME_TYPES.CHESS,
     whiteUserId = null,
     blackUserId = null,
     perMoveMs,
@@ -196,6 +190,7 @@ class GameManager {
       finishedAt: null,
       result: null,
       moveCount: 0,
+      drawOffer: null,
       rematchOf,
       rematchGameId: null,
     };
@@ -273,9 +268,21 @@ class GameManager {
       finishedAt: null,
       result: null,
       moveCount: Number(state.moveCount) || 0,
+      drawOffer: null,
       rematchOf: state.rematchOf ?? null,
       rematchGameId: null,
     };
+
+    // Une proposition de nulle encore en attente survit au redémarrage.
+    if (playing && state.drawOffer && typeof state.drawOffer === 'object') {
+      const white = session.players.white;
+      const black = session.players.black;
+      if (state.drawOffer.by === white && white) {
+        session.drawOffer = { by: white, side: SIDE_WHITE, at: Number(state.drawOffer.at) || createdAt };
+      } else if (state.drawOffer.by === black && black) {
+        session.drawOffer = { by: black, side: SIDE_BLACK, at: Number(state.drawOffer.at) || createdAt };
+      }
+    }
 
     this._sessions.set(session.id, session);
     if (playing) {
@@ -342,18 +349,10 @@ class GameManager {
       throw new GameError("Ce n'est pas votre tour.", 'not_your_turn', 409);
     }
 
-    // Chaque moteur valide la forme de son coup : chemin complet aux dames,
-    // départ/arrivée aux échecs.
-    if (session.gameType === GAME_TYPES.CHESS) {
-      if (!Number.isInteger(move?.from) || !Number.isInteger(move?.to)) {
-        throw new GameError(
-          'Coup invalide : départ et arrivée sont obligatoires.',
-          'invalid_move_payload',
-        );
-      }
-    } else if (!Array.isArray(move?.path)) {
+    // Le moteur valide la forme du coup : départ et arrivée aux échecs.
+    if (!Number.isInteger(move?.from) || !Number.isInteger(move?.to)) {
       throw new GameError(
-        'Coup invalide : le chemin (`path`) est obligatoire.',
+        'Coup invalide : départ et arrivée sont obligatoires.',
         'invalid_move_payload',
       );
     }
@@ -361,6 +360,12 @@ class GameManager {
     const accepted = session.engine.play(move);
     if (!accepted) {
       throw new GameError('Coup illégal.', 'illegal_move', 422);
+    }
+
+    // Jouer un coup quand l'adversaire avait proposé la nulle vaut refus.
+    // Si c'est le proposeur qui joue, sa proposition reste valable.
+    if (session.drawOffer && session.drawOffer.side !== side) {
+      session.drawOffer = null;
     }
 
     session.moveCount++;
@@ -374,6 +379,101 @@ class GameManager {
     });
 
     this._afterMove(session);
+    return this.publicState(session);
+  }
+
+  /**
+   * Propose la nulle. La proposition reste en attente jusqu'à ce que
+   * l'adversaire l'accepte, la refuse, ou joue un coup (refus implicite).
+   * Reproposter sa propre offre est idempotent.
+   */
+  offerDraw(gameId, userId) {
+    const session = this._require(gameId);
+    const id = cleanUserId(userId);
+    const side = this._sideOf(session, id);
+    if (!side) throw new GameError('Vous ne jouez pas cette partie.', 'not_seated', 403);
+    if (session.status === SESSION_STATUS.FINISHED) {
+      throw new GameError('La partie est terminée.', 'game_finished', 409);
+    }
+    if (session.status !== SESSION_STATUS.PLAYING) {
+      throw new GameError(
+        "La partie n'a pas encore commencé : il manque un joueur.",
+        'game_waiting',
+        409,
+      );
+    }
+    if (this._expireIfDue(session)) return this.publicState(session);
+
+    if (session.drawOffer) {
+      if (session.drawOffer.side === side) return this.publicState(session);
+      throw new GameError(
+        'Une proposition de nulle est déjà en attente.',
+        'draw_offer_pending',
+        409,
+      );
+    }
+
+    session.drawOffer = { by: id, side, at: this._now() };
+    this._save(session);
+    this._emit({
+      type: 'draw_offer',
+      gameId: session.id,
+      by: id,
+      side,
+      state: this.publicState(session),
+    });
+    return this.publicState(session);
+  }
+
+  /** Répond à une proposition de nulle : `accept === true` pour accepter. */
+  respondDraw(gameId, userId, accept) {
+    const session = this._require(gameId);
+    const id = cleanUserId(userId);
+    const side = this._sideOf(session, id);
+    if (!side) throw new GameError('Vous ne jouez pas cette partie.', 'not_seated', 403);
+    if (session.status === SESSION_STATUS.FINISHED) {
+      throw new GameError('La partie est terminée.', 'game_finished', 409);
+    }
+    if (session.status !== SESSION_STATUS.PLAYING) {
+      throw new GameError(
+        "La partie n'a pas encore commencé : il manque un joueur.",
+        'game_waiting',
+        409,
+      );
+    }
+    if (this._expireIfDue(session)) return this.publicState(session);
+
+    const offer = session.drawOffer;
+    if (!offer) {
+      throw new GameError(
+        'Aucune proposition de nulle en attente.',
+        'no_draw_offer',
+        409,
+      );
+    }
+    if (offer.side === side) {
+      throw new GameError(
+        'Vous ne pouvez pas répondre à votre propre proposition.',
+        'own_draw_offer',
+        409,
+      );
+    }
+
+    if (accept) {
+      session.engine.agreeDraw(REASON.AGREEMENT);
+      this._finish(session);
+      return this.publicState(session);
+    }
+
+    session.drawOffer = null;
+    this._save(session);
+    this._emit({
+      type: 'draw_declined',
+      gameId: session.id,
+      by: id,
+      side,
+      state: this.publicState(session),
+    });
     return this.publicState(session);
   }
 
@@ -431,7 +531,16 @@ class GameManager {
     // joueurs) convergent au lieu d'ouvrir deux parties.
     if (session.rematchGameId) {
       const existing = this._sessions.get(session.rematchGameId);
-      if (existing) return this.publicState(existing);
+      if (existing) {
+        // La revanche existe déjà (l'autre joueur l'avait demandée) : on
+        // rediffuse son code pour que le premier demandeur la rejoigne aussi.
+        this._emit({
+          type: 'rematch',
+          gameId: session.id,
+          rematchGameId: existing.id,
+        });
+        return this.publicState(existing);
+      }
       session.rematchGameId = null;
     }
 
@@ -639,6 +748,7 @@ class GameManager {
     session.status = SESSION_STATUS.FINISHED;
     session.finishedAt = this._now();
     session.deadlineAt = null;
+    session.drawOffer = null;
     this._clearTimer(session.id);
 
     const outcome = session.engine.outcome;
@@ -728,6 +838,13 @@ class GameManager {
       cells: engine.cells,
       moveCount: session.moveCount,
       lastMove: engine.lastMove,
+      // Liste des coups joués (notation algébrique comprise) pour l'affichage
+      // de la partie et des pièces capturées. L'état moteur complet reste
+      // réservé à l'archive.
+      moves: engine.history,
+      drawOffer: session.drawOffer
+        ? { by: session.drawOffer.by, side: session.drawOffer.side, at: session.drawOffer.at }
+        : null,
       legalMoves:
         session.status === SESSION_STATUS.PLAYING
           ? engine.legalMoves().map((move) => (move.toJSON ? move.toJSON() : move))
@@ -740,13 +857,11 @@ class GameManager {
       finishedAt: session.finishedAt,
     };
 
-    if (session.gameType === GAME_TYPES.CHESS) {
-      state.check = engine.inCheck(engine.sideToMove);
-      state.castling = engine.castling;
-      state.enPassant = engine.enPassant;
-      state.halfmoveClock = engine.halfmoveClock;
-      state.fullmoveNumber = engine.fullmoveNumber;
-    }
+    state.check = engine.inCheck(engine.sideToMove);
+    state.castling = engine.castling;
+    state.enPassant = engine.enPassant;
+    state.halfmoveClock = engine.halfmoveClock;
+    state.fullmoveNumber = engine.fullmoveNumber;
     return state;
   }
 

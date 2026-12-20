@@ -16,16 +16,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { normalizePaymentReference } = require('./payments');
-
-/** Erreur métier, convertie en réponse HTTP par la couche API. */
-class ApiError extends Error {
-  constructor(code, message, httpStatus = 400) {
-    super(message);
-    this.name = 'ApiError';
-    this.code = code;
-    this.httpStatus = httpStatus;
-  }
-}
+// Erreur métier commune, convertie en réponse HTTP par la couche API.
+const { ApiError } = require('./errors');
+const football = require('./football');
 
 const PHONE_RE = /^\+?[0-9]{6,20}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -121,13 +114,9 @@ const KYC_MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
 // ---------------------------------------------------------------------------
 
 const TOURNAMENT_GAMES = new Set([
-  'draughts10',
   'chess',
   'roulette',
   'slots',
-  'racing',
-  'racing_f1',
-  'racing_moto',
 ]);
 const TOURNAMENT_FORMATS = new Set(['swiss', 'knockout', 'round_robin']);
 const TOURNAMENT_EDITABLE_STATUSES = new Set(['open', 'running']);
@@ -174,7 +163,7 @@ function validateTournamentFields(input, { requireName = true } = {}) {
   }
 
   if (requireName || provided('game')) {
-    const game = String(source.game ?? 'draughts10').trim();
+    const game = String(source.game ?? 'chess').trim();
     if (!TOURNAMENT_GAMES.has(game)) {
       throw new ApiError('invalid_game', 'Jeu du tournoi inconnu');
     }
@@ -393,6 +382,9 @@ class MemoryStore {
     this.aviatorBets = new Map();
     this.aviatorBetKeys = new Map();
     this.aviatorRoundUsers = new Map();
+    this.footballMatches = new Map();
+    this.footballBets = new Map();
+    this.footballBetKeys = new Map();
     this.tournaments = new Map();
     this.entries = new Map();
     this.games = new Map();
@@ -405,10 +397,10 @@ class MemoryStore {
   }
 
   _seedTournament() {
-    this.tournaments.set('dames_tournoi_1', {
-      id: 'dames_tournoi_1',
-      name: 'Dames 10×10 — Tournoi Pro',
-      game: 'draughts10',
+    this.tournaments.set('chess_tournoi_1', {
+      id: 'chess_tournoi_1',
+      name: 'Échecs — Tournoi Pro',
+      game: 'chess',
       format: 'swiss',
       entryFeeGnf: 10000,
       maxPlayers: 32,
@@ -1535,7 +1527,7 @@ class MemoryStore {
   async recordGame(state) {
     const game = {
       id: state.gameId,
-      game: state.gameType ?? 'draughts10',
+      game: state.gameType ?? 'chess',
       whiteUserId: state.players?.white ?? null,
       blackUserId: state.players?.black ?? null,
       resultStatus: state.result?.status ?? 'playing',
@@ -1918,6 +1910,418 @@ class MemoryStore {
     }
     tournament.status = 'finished';
     return this.getTournament(tournamentId);
+  }
+
+  // --- Football (paris sportifs) -----------------------------------------
+
+  _presentFootballMatch(match) {
+    if (!match) return null;
+    return {
+      ...match,
+      bettingOpen:
+        match.status === 'open' && this.clock() < match.startsAt.getTime(),
+    };
+  }
+
+  _findFootballBetByKey(userId, key) {
+    const id = this.footballBetKeys.get(`${userId}:${key}`);
+    return id ? this.footballBets.get(id) ?? null : null;
+  }
+
+  _footballRefundSummary(matchId) {
+    let refundedBets = 0;
+    let refundedGNF = 0;
+    for (const bet of this.footballBets.values()) {
+      if (bet.matchId !== matchId || bet.status !== 'refunded') continue;
+      refundedBets += 1;
+      refundedGNF += bet.stakeGNF;
+    }
+    return { refundedBets, refundedGNF };
+  }
+
+  _footballSettlementSummary(match) {
+    let wonBets = 0;
+    let lostBets = 0;
+    let totalPayoutGNF = 0;
+    for (const bet of this.footballBets.values()) {
+      if (bet.matchId !== match.id) continue;
+      if (bet.status === 'won') {
+        wonBets += 1;
+        totalPayoutGNF += bet.payoutGNF;
+      } else if (bet.status === 'lost') {
+        lostBets += 1;
+      }
+    }
+    return {
+      match: this._presentFootballMatch(match),
+      settledBets: wonBets + lostBets,
+      wonBets,
+      lostBets,
+      totalPayoutGNF,
+    };
+  }
+
+  async createFootballMatch(input = {}) {
+    const fields = football.resolveMatchFields(input, { now: this.clock() });
+    const now = new Date(this.clock());
+    const match = {
+      id: newId('match'),
+      ...fields,
+      status: 'open',
+      score: null,
+      createdAt: now,
+      updatedAt: now,
+      closedAt: null,
+      settledAt: null,
+      cancelledAt: null,
+      cancelReason: null,
+    };
+    this.footballMatches.set(match.id, match);
+    return this._presentFootballMatch(match);
+  }
+
+  async updateFootballMatch(matchId, input = {}) {
+    const match = this.footballMatches.get(String(matchId ?? ''));
+    if (!match) throw new ApiError('match_not_found', 'Match inconnu', 404);
+    if (match.status !== 'open') {
+      throw new ApiError(
+        'match_closed',
+        'Seul un match ouvert aux paris peut être modifié',
+        409,
+      );
+    }
+    const fields = football.resolveMatchFields(input, {
+      previous: match,
+      now: this.clock(),
+    });
+    Object.assign(match, fields);
+    match.updatedAt = new Date(this.clock());
+    return this._presentFootballMatch(match);
+  }
+
+  async getFootballMatch(matchId) {
+    return this._presentFootballMatch(
+      this.footballMatches.get(String(matchId ?? '')),
+    );
+  }
+
+  async listFootballMatches({ status = null, limit = 50 } = {}) {
+    const filter = status && status !== 'all' ? String(status) : null;
+    if (
+      filter &&
+      !['upcoming', 'open', 'closed', 'settled', 'cancelled'].includes(filter)
+    ) {
+      throw new ApiError('invalid_status', 'Filtre de statut inconnu');
+    }
+    const matches = [...this.footballMatches.values()].filter((match) => {
+      if (filter === 'upcoming') {
+        return match.status === 'open' || match.status === 'closed';
+      }
+      return !filter || match.status === filter;
+    });
+    if (filter === 'upcoming' || filter === 'open' || filter === 'closed') {
+      matches.sort((a, b) => a.startsAt.getTime() - b.startsAt.getTime());
+    } else if (filter === 'settled' || filter === 'cancelled') {
+      const at = (entry) =>
+        (entry.settledAt ?? entry.cancelledAt ?? entry.updatedAt).getTime();
+      matches.sort((a, b) => at(b) - at(a));
+    } else {
+      matches.sort((a, b) => b.startsAt.getTime() - a.startsAt.getTime());
+    }
+    return matches
+      .slice(0, clampLimit(limit, 50, 100))
+      .map((match) => this._presentFootballMatch(match));
+  }
+
+  async closeFootballMatch(matchId) {
+    const match = this.footballMatches.get(String(matchId ?? ''));
+    if (!match) throw new ApiError('match_not_found', 'Match inconnu', 404);
+    if (match.status === 'closed') {
+      return { match: this._presentFootballMatch(match), duplicated: true };
+    }
+    if (match.status !== 'open') {
+      throw new ApiError(
+        'invalid_state',
+        'Ce match ne peut plus être clôturé',
+        409,
+      );
+    }
+    const now = new Date(this.clock());
+    match.status = 'closed';
+    match.closedAt = now;
+    match.updatedAt = now;
+    return { match: this._presentFootballMatch(match), duplicated: false };
+  }
+
+  async placeFootballBet({
+    userId,
+    matchId,
+    market,
+    selection,
+    amountGNF,
+    idempotencyKey,
+  }) {
+    this._requireUser(userId);
+    const key = normalizeIdempotencyKey(idempotencyKey);
+    const existing = this._findFootballBetByKey(userId, key);
+    if (existing) {
+      return {
+        bet: existing,
+        match: this._presentFootballMatch(
+          this.footballMatches.get(existing.matchId),
+        ),
+        transaction: null,
+        balanceGNF: existing.balanceAfterGNF,
+        duplicated: true,
+      };
+    }
+    const match = this.footballMatches.get(String(matchId ?? ''));
+    if (!match) throw new ApiError('match_not_found', 'Match inconnu', 404);
+    if (match.status !== 'open' || this.clock() >= match.startsAt.getTime()) {
+      throw new ApiError(
+        'betting_closed',
+        'Les paris sont fermés pour ce match',
+        409,
+      );
+    }
+    const normalized = football.normalizeBetSelection(market, selection);
+    const marketCode = normalized.market;
+    const selectionCode = normalized.selection;
+    const oddsMilli = match.markets[marketCode]
+      ? match.markets.oddsMilli[selectionCode]
+      : null;
+    if (oddsMilli == null) {
+      throw new ApiError(
+        'market_disabled',
+        'Ce marché n’est pas proposé pour ce match',
+      );
+    }
+    const stakeGNF = football.normalizeBetAmount(amountGNF);
+    const balance = this.wallets.get(userId) ?? 0;
+    if (balance < stakeGNF) {
+      throw new ApiError('insufficient_funds', 'Solde insuffisant');
+    }
+    const balanceAfterGNF = balance - stakeGNF;
+    this.wallets.set(userId, balanceAfterGNF);
+
+    const now = new Date(this.clock());
+    const transaction = {
+      id: newId('tx'),
+      userId,
+      kind: 'football_bet',
+      amountGNF: -stakeGNF,
+      status: 'completed',
+      operator: null,
+      phoneNumber: null,
+      reference: 'football',
+      idempotencyKey: key,
+      createdAt: now,
+      settledAt: now,
+    };
+    this.transactions.set(transaction.id, transaction);
+
+    const lineMilli =
+      marketCode === 'totals' ? match.markets.totalsLineMilli : null;
+    const bet = {
+      id: newId('fbbet'),
+      matchId: match.id,
+      userId,
+      market: marketCode,
+      selection: selectionCode,
+      selectionLabel: football.selectionLabel(
+        { market: marketCode, selection: selectionCode, lineMilli },
+        match,
+      ),
+      oddsMilli,
+      lineMilli,
+      stakeGNF,
+      status: 'pending',
+      payoutGNF: 0,
+      netGNF: -stakeGNF,
+      balanceAfterGNF,
+      transactionId: transaction.id,
+      payoutTransactionId: null,
+      idempotencyKey: key,
+      createdAt: now,
+      settledAt: null,
+    };
+    this.footballBets.set(bet.id, bet);
+    this.footballBetKeys.set(`${userId}:${key}`, bet.id);
+    return {
+      bet,
+      match: this._presentFootballMatch(match),
+      transaction,
+      balanceGNF: balanceAfterGNF,
+      duplicated: false,
+    };
+  }
+
+  async findFootballBetByKey(userId, idempotencyKey) {
+    const key =
+      typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!key) return null;
+    return this._findFootballBetByKey(userId, key);
+  }
+
+  async listFootballBetsByUser(userId, { limit = 50 } = {}) {
+    return [...this.footballBets.values()]
+      .filter((bet) => bet.userId === userId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, clampLimit(limit, 50, 100))
+      .map((bet) => ({
+        bet,
+        match: this._presentFootballMatch(
+          this.footballMatches.get(bet.matchId),
+        ),
+      }));
+  }
+
+  async listFootballBetsByMatch(matchId, { limit = 200 } = {}) {
+    return [...this.footballBets.values()]
+      .filter((bet) => bet.matchId === matchId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, clampLimit(limit, 200, 500))
+      .map((bet) => ({
+        bet,
+        displayName: this.users.get(bet.userId)?.displayName ?? null,
+      }));
+  }
+
+  async settleFootballMatch(matchId, { homeGoals, awayGoals } = {}) {
+    const match = this.footballMatches.get(String(matchId ?? ''));
+    if (!match) throw new ApiError('match_not_found', 'Match inconnu', 404);
+    if (match.status === 'cancelled') {
+      throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
+    }
+    const score = football.validateScore(homeGoals, awayGoals);
+    if (match.status === 'settled') {
+      if (
+        match.score &&
+        match.score.homeGoals === score.homeGoals &&
+        match.score.awayGoals === score.awayGoals
+      ) {
+        return { ...this._footballSettlementSummary(match), duplicated: true };
+      }
+      throw new ApiError(
+        'match_already_settled',
+        'Ce match est déjà réglé avec un autre score',
+        409,
+      );
+    }
+    const now = new Date(this.clock());
+    let wonBets = 0;
+    let lostBets = 0;
+    let totalPayoutGNF = 0;
+    for (const bet of this.footballBets.values()) {
+      if (bet.matchId !== matchId || bet.status !== 'pending') continue;
+      if (football.selectionWins(bet, score)) {
+        const payout = football.footballPayoutGNF(bet.stakeGNF, bet.oddsMilli);
+        const balance = this.wallets.get(bet.userId) ?? 0;
+        const balanceAfterGNF = balance + payout;
+        this.wallets.set(bet.userId, balanceAfterGNF);
+        const transaction = {
+          id: newId('tx'),
+          userId: bet.userId,
+          kind: 'football_bet',
+          amountGNF: payout,
+          status: 'completed',
+          operator: null,
+          phoneNumber: null,
+          reference: 'football',
+          idempotencyKey: `${bet.id}:payout`,
+          createdAt: now,
+          settledAt: now,
+        };
+        this.transactions.set(transaction.id, transaction);
+        bet.status = 'won';
+        bet.payoutGNF = payout;
+        bet.netGNF = payout - bet.stakeGNF;
+        bet.balanceAfterGNF = balanceAfterGNF;
+        bet.payoutTransactionId = transaction.id;
+        bet.settledAt = now;
+        wonBets += 1;
+        totalPayoutGNF += payout;
+      } else {
+        bet.status = 'lost';
+        bet.payoutGNF = 0;
+        bet.netGNF = -bet.stakeGNF;
+        bet.settledAt = now;
+        lostBets += 1;
+      }
+    }
+    match.status = 'settled';
+    match.score = score;
+    match.settledAt = now;
+    match.updatedAt = now;
+    return {
+      match: this._presentFootballMatch(match),
+      settledBets: wonBets + lostBets,
+      wonBets,
+      lostBets,
+      totalPayoutGNF,
+      duplicated: false,
+    };
+  }
+
+  async cancelFootballMatch(matchId, { reason = null } = {}) {
+    const match = this.footballMatches.get(String(matchId ?? ''));
+    if (!match) throw new ApiError('match_not_found', 'Match inconnu', 404);
+    if (match.status === 'settled') {
+      throw new ApiError(
+        'match_already_settled',
+        'Un match réglé ne peut plus être annulé',
+        409,
+      );
+    }
+    const cancelReason = football.normalizeCancelReason(reason);
+    if (match.status === 'cancelled') {
+      return {
+        match: this._presentFootballMatch(match),
+        ...this._footballRefundSummary(match.id),
+        duplicated: true,
+      };
+    }
+    const now = new Date(this.clock());
+    let refundedBets = 0;
+    let refundedGNF = 0;
+    for (const bet of this.footballBets.values()) {
+      if (bet.matchId !== match.id || bet.status !== 'pending') continue;
+      const balance = this.wallets.get(bet.userId) ?? 0;
+      const balanceAfterGNF = balance + bet.stakeGNF;
+      this.wallets.set(bet.userId, balanceAfterGNF);
+      const transaction = {
+        id: newId('tx'),
+        userId: bet.userId,
+        kind: 'football_bet',
+        amountGNF: bet.stakeGNF,
+        status: 'completed',
+        operator: null,
+        phoneNumber: null,
+        reference: 'football',
+        idempotencyKey: `${bet.id}:refund`,
+        createdAt: now,
+        settledAt: now,
+      };
+      this.transactions.set(transaction.id, transaction);
+      bet.status = 'refunded';
+      bet.payoutGNF = bet.stakeGNF;
+      bet.netGNF = 0;
+      bet.balanceAfterGNF = balanceAfterGNF;
+      bet.payoutTransactionId = transaction.id;
+      bet.settledAt = now;
+      refundedBets += 1;
+      refundedGNF += bet.stakeGNF;
+    }
+    match.status = 'cancelled';
+    match.cancelledAt = now;
+    match.cancelReason = cancelReason;
+    match.updatedAt = now;
+    return {
+      match: this._presentFootballMatch(match),
+      refundedBets,
+      refundedGNF,
+      duplicated: false,
+    };
   }
 }
 
@@ -3253,7 +3657,7 @@ class PostgresStore {
     const toTimestamp = (ms) => (Number.isFinite(ms) ? new Date(ms) : null);
     const values = [
       state.gameId,
-      state.gameType ?? 'draughts10',
+      state.gameType ?? 'chess',
       state.players?.white ?? null,
       state.players?.black ?? null,
       state.result?.status ?? 'playing',
@@ -4081,6 +4485,683 @@ class PostgresStore {
         { ...found.rows[0], status: 'finished' },
         Number(count.rows[0].total),
       );
+    });
+  }
+
+  // --- Football (paris sportifs) -----------------------------------------
+
+  _mapFootballMatch(row) {
+    return {
+      id: row.id,
+      homeTeam: row.home_team,
+      awayTeam: row.away_team,
+      competition: row.competition ?? null,
+      startsAt: row.starts_at,
+      status: row.status,
+      bettingOpen:
+        row.status === 'open' &&
+        new Date(row.starts_at).getTime() > Date.now(),
+      markets: {
+        matchResult: Boolean(row.match_result_enabled),
+        doubleChance: Boolean(row.double_chance_enabled),
+        totals: Boolean(row.totals_enabled),
+        totalsLineMilli: Number(row.totals_line_milli),
+        oddsMilli: {
+          home: row.home_odds_milli == null ? null : Number(row.home_odds_milli),
+          draw: row.draw_odds_milli == null ? null : Number(row.draw_odds_milli),
+          away: row.away_odds_milli == null ? null : Number(row.away_odds_milli),
+          homeOrDraw:
+            row.home_or_draw_odds_milli == null
+              ? null
+              : Number(row.home_or_draw_odds_milli),
+          homeOrAway:
+            row.home_or_away_odds_milli == null
+              ? null
+              : Number(row.home_or_away_odds_milli),
+          drawOrAway:
+            row.draw_or_away_odds_milli == null
+              ? null
+              : Number(row.draw_or_away_odds_milli),
+          over: row.over_odds_milli == null ? null : Number(row.over_odds_milli),
+          under:
+            row.under_odds_milli == null ? null : Number(row.under_odds_milli),
+        },
+      },
+      score:
+        row.home_goals == null || row.away_goals == null
+          ? null
+          : {
+              homeGoals: Number(row.home_goals),
+              awayGoals: Number(row.away_goals),
+            },
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      closedAt: row.closed_at ?? null,
+      settledAt: row.settled_at ?? null,
+      cancelledAt: row.cancelled_at ?? null,
+      cancelReason: row.cancel_reason ?? null,
+    };
+  }
+
+  _mapFootballBet(row) {
+    return {
+      id: row.id,
+      matchId: row.match_id,
+      userId: row.user_id,
+      market: row.market,
+      selection: row.selection,
+      selectionLabel: row.selection_label,
+      oddsMilli: Number(row.odds_milli),
+      lineMilli: row.line_milli == null ? null : Number(row.line_milli),
+      stakeGNF: Number(row.stake_gnf),
+      status: row.status,
+      payoutGNF: Number(row.payout_gnf),
+      netGNF: Number(row.net_gnf),
+      balanceAfterGNF: Number(row.balance_after_gnf),
+      transactionId: row.transaction_id ?? null,
+      payoutTransactionId: row.payout_transaction_id ?? null,
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+      settledAt: row.settled_at ?? null,
+    };
+  }
+
+  async createFootballMatch(input = {}) {
+    const fields = football.resolveMatchFields(input, { now: Date.now() });
+    const odds = fields.markets.oddsMilli;
+    const result = await this.pool.query(
+      `insert into football_matches
+         (id, home_team, away_team, competition, starts_at, status,
+          match_result_enabled, double_chance_enabled, totals_enabled,
+          totals_line_milli, home_odds_milli, draw_odds_milli, away_odds_milli,
+          home_or_draw_odds_milli, home_or_away_odds_milli,
+          draw_or_away_odds_milli, over_odds_milli, under_odds_milli)
+       values ($1, $2, $3, $4, $5, 'open', $6, $7, $8, $9,
+               $10, $11, $12, $13, $14, $15, $16, $17)
+       returning *`,
+      [
+        newId('match'),
+        fields.homeTeam,
+        fields.awayTeam,
+        fields.competition,
+        fields.startsAt,
+        fields.markets.matchResult,
+        fields.markets.doubleChance,
+        fields.markets.totals,
+        fields.markets.totalsLineMilli,
+        odds.home,
+        odds.draw,
+        odds.away,
+        odds.homeOrDraw,
+        odds.homeOrAway,
+        odds.drawOrAway,
+        odds.over,
+        odds.under,
+      ],
+    );
+    return this._mapFootballMatch(result.rows[0]);
+  }
+
+  async updateFootballMatch(matchId, input = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from football_matches where id = $1 for update',
+        [matchId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('match_not_found', 'Match inconnu', 404);
+      }
+      const current = this._mapFootballMatch(found.rows[0]);
+      if (current.status !== 'open') {
+        throw new ApiError(
+          'match_closed',
+          'Seul un match ouvert aux paris peut être modifié',
+          409,
+        );
+      }
+      const fields = football.resolveMatchFields(input, {
+        previous: current,
+        now: Date.now(),
+      });
+      const odds = fields.markets.oddsMilli;
+      const updated = await client.query(
+        `update football_matches
+            set home_team = $2,
+                away_team = $3,
+                competition = $4,
+                starts_at = $5,
+                match_result_enabled = $6,
+                double_chance_enabled = $7,
+                totals_enabled = $8,
+                totals_line_milli = $9,
+                home_odds_milli = $10,
+                draw_odds_milli = $11,
+                away_odds_milli = $12,
+                home_or_draw_odds_milli = $13,
+                home_or_away_odds_milli = $14,
+                draw_or_away_odds_milli = $15,
+                over_odds_milli = $16,
+                under_odds_milli = $17,
+                updated_at = now()
+          where id = $1
+          returning *`,
+        [
+          matchId,
+          fields.homeTeam,
+          fields.awayTeam,
+          fields.competition,
+          fields.startsAt,
+          fields.markets.matchResult,
+          fields.markets.doubleChance,
+          fields.markets.totals,
+          fields.markets.totalsLineMilli,
+          odds.home,
+          odds.draw,
+          odds.away,
+          odds.homeOrDraw,
+          odds.homeOrAway,
+          odds.drawOrAway,
+          odds.over,
+          odds.under,
+        ],
+      );
+      return this._mapFootballMatch(updated.rows[0]);
+    });
+  }
+
+  async getFootballMatch(matchId) {
+    const result = await this.pool.query(
+      'select * from football_matches where id = $1',
+      [matchId],
+    );
+    return result.rowCount ? this._mapFootballMatch(result.rows[0]) : null;
+  }
+
+  async listFootballMatches({ status = null, limit = 50 } = {}) {
+    const filter = status && status !== 'all' ? String(status) : null;
+    let where = '';
+    let order = 'starts_at desc';
+    const params = [];
+    if (filter === 'upcoming') {
+      where = `where status in ('open', 'closed')`;
+      order = 'starts_at asc';
+    } else if (filter === 'open' || filter === 'closed') {
+      where = 'where status = $1';
+      params.push(filter);
+      order = 'starts_at asc';
+    } else if (filter === 'settled') {
+      where = 'where status = $1';
+      params.push(filter);
+      order = 'settled_at desc, updated_at desc';
+    } else if (filter === 'cancelled') {
+      where = 'where status = $1';
+      params.push(filter);
+      order = 'cancelled_at desc, updated_at desc';
+    } else if (filter) {
+      throw new ApiError('invalid_status', 'Filtre de statut inconnu');
+    }
+    params.push(clampLimit(limit, 50, 100));
+    const result = await this.pool.query(
+      `select * from football_matches ${where}
+        order by ${order}
+        limit $${params.length}`,
+      params,
+    );
+    return result.rows.map((row) => this._mapFootballMatch(row));
+  }
+
+  async closeFootballMatch(matchId) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from football_matches where id = $1 for update',
+        [matchId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('match_not_found', 'Match inconnu', 404);
+      }
+      const match = this._mapFootballMatch(found.rows[0]);
+      if (match.status === 'closed') {
+        return { match, duplicated: true };
+      }
+      if (match.status !== 'open') {
+        throw new ApiError(
+          'invalid_state',
+          'Ce match ne peut plus être clôturé',
+          409,
+        );
+      }
+      const updated = await client.query(
+        `update football_matches
+            set status = 'closed', closed_at = now(), updated_at = now()
+          where id = $1
+          returning *`,
+        [matchId],
+      );
+      return { match: this._mapFootballMatch(updated.rows[0]), duplicated: false };
+    });
+  }
+
+  async findFootballBetByKey(userId, idempotencyKey) {
+    const key =
+      typeof idempotencyKey === 'string' ? idempotencyKey.trim() : '';
+    if (!key) return null;
+    const result = await this.pool.query(
+      'select * from football_bets where user_id = $1 and idempotency_key = $2',
+      [userId, key],
+    );
+    return result.rowCount ? this._mapFootballBet(result.rows[0]) : null;
+  }
+
+  async placeFootballBet({
+    userId,
+    matchId,
+    market,
+    selection,
+    amountGNF,
+    idempotencyKey,
+  }) {
+    const key = normalizeIdempotencyKey(idempotencyKey);
+
+    const existingLookup = async () => {
+      const existingRes = await this.pool.query(
+        'select * from football_bets where user_id = $1 and idempotency_key = $2',
+        [userId, key],
+      );
+      if (!existingRes.rowCount) return null;
+      const bet = this._mapFootballBet(existingRes.rows[0]);
+      const matchRes = await this.pool.query(
+        'select * from football_matches where id = $1',
+        [bet.matchId],
+      );
+      return {
+        bet,
+        match: matchRes.rowCount ? this._mapFootballMatch(matchRes.rows[0]) : null,
+        transaction: null,
+        balanceGNF: bet.balanceAfterGNF,
+        duplicated: true,
+      };
+    };
+
+    const existing = await existingLookup();
+    if (existing) return existing;
+
+    try {
+      return await withTransaction(this.pool, async (client) => {
+        const insideExisting = await client.query(
+          'select * from football_bets where user_id = $1 and idempotency_key = $2',
+          [userId, key],
+        );
+        if (insideExisting.rowCount) {
+          const bet = this._mapFootballBet(insideExisting.rows[0]);
+          const matchRes = await client.query(
+            'select * from football_matches where id = $1',
+            [bet.matchId],
+          );
+          return {
+            bet,
+            match: matchRes.rowCount
+              ? this._mapFootballMatch(matchRes.rows[0])
+              : null,
+            transaction: null,
+            balanceGNF: bet.balanceAfterGNF,
+            duplicated: true,
+          };
+        }
+
+        const matchRes = await client.query(
+          'select * from football_matches where id = $1 for update',
+          [String(matchId ?? '')],
+        );
+        if (!matchRes.rowCount) {
+          throw new ApiError('match_not_found', 'Match inconnu', 404);
+        }
+        const match = this._mapFootballMatch(matchRes.rows[0]);
+        if (match.status !== 'open' || !match.bettingOpen) {
+          throw new ApiError(
+            'betting_closed',
+            'Les paris sont fermés pour ce match',
+            409,
+          );
+        }
+        const normalized = football.normalizeBetSelection(market, selection);
+        const marketCode = normalized.market;
+        const selectionCode = normalized.selection;
+        const oddsMilli = match.markets[marketCode]
+          ? match.markets.oddsMilli[selectionCode]
+          : null;
+        if (oddsMilli == null) {
+          throw new ApiError(
+            'market_disabled',
+            'Ce marché n’est pas proposé pour ce match',
+          );
+        }
+        const stakeGNF = football.normalizeBetAmount(amountGNF);
+        const balance = await this._lockWallet(client, userId);
+        if (balance < stakeGNF) {
+          throw new ApiError('insufficient_funds', 'Solde insuffisant');
+        }
+        const balanceAfterGNF = balance - stakeGNF;
+        await client.query(
+          `update wallets
+              set balance_gnf = balance_gnf - $1::bigint, updated_at = now()
+            where user_id = $2`,
+          [stakeGNF, userId],
+        );
+        const transactionId = newId('tx');
+        const insertedTransaction = await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference,
+              idempotency_key, settled_at)
+           values ($1, $2, 'football_bet', $3::bigint, 'completed',
+                   'football', $4, now())
+           returning *`,
+          [transactionId, userId, -stakeGNF, key],
+        );
+        const lineMilli =
+          marketCode === 'totals' ? match.markets.totalsLineMilli : null;
+        const inserted = await client.query(
+          `insert into football_bets
+             (id, match_id, user_id, market, selection, selection_label,
+              odds_milli, line_milli, stake_gnf, status, payout_gnf, net_gnf,
+              balance_after_gnf, transaction_id, idempotency_key)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::bigint, 'pending',
+                   0, $10::bigint, $11::bigint, $12, $13)
+           returning *`,
+          [
+            newId('fbbet'),
+            match.id,
+            userId,
+            marketCode,
+            selectionCode,
+            football.selectionLabel(
+              { market: marketCode, selection: selectionCode, lineMilli },
+              match,
+            ),
+            oddsMilli,
+            lineMilli,
+            stakeGNF,
+            -stakeGNF,
+            balanceAfterGNF,
+            transactionId,
+            key,
+          ],
+        );
+        return {
+          bet: this._mapFootballBet(inserted.rows[0]),
+          match,
+          transaction: this._mapTransaction(insertedTransaction.rows[0]),
+          balanceGNF: balanceAfterGNF,
+          duplicated: false,
+        };
+      });
+    } catch (error) {
+      if (error && error.code === '23505') {
+        const raced = await existingLookup();
+        if (raced) return raced;
+      }
+      throw error;
+    }
+  }
+
+  async listFootballBetsByUser(userId, { limit = 50 } = {}) {
+    const betsRes = await this.pool.query(
+      `select * from football_bets
+        where user_id = $1
+        order by created_at desc
+        limit $2`,
+      [userId, clampLimit(limit, 50, 100)],
+    );
+    const bets = betsRes.rows.map((row) => this._mapFootballBet(row));
+    if (bets.length === 0) return [];
+    const ids = [...new Set(bets.map((bet) => bet.matchId))];
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(', ');
+    const matchesRes = await this.pool.query(
+      `select * from football_matches where id in (${placeholders})`,
+      ids,
+    );
+    const matchesById = new Map(
+      matchesRes.rows.map((row) => {
+        const match = this._mapFootballMatch(row);
+        return [match.id, match];
+      }),
+    );
+    return bets.map((bet) => ({
+      bet,
+      match: matchesById.get(bet.matchId) ?? null,
+    }));
+  }
+
+  async listFootballBetsByMatch(matchId, { limit = 200 } = {}) {
+    const result = await this.pool.query(
+      `select b.*, u.display_name
+         from football_bets b
+         join users u on u.id = b.user_id
+        where b.match_id = $1
+        order by b.created_at desc
+        limit $2`,
+      [matchId, clampLimit(limit, 200, 500)],
+    );
+    return result.rows.map((row) => ({
+      bet: this._mapFootballBet(row),
+      displayName: row.display_name ?? null,
+    }));
+  }
+
+  async settleFootballMatch(matchId, { homeGoals, awayGoals } = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from football_matches where id = $1 for update',
+        [matchId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('match_not_found', 'Match inconnu', 404);
+      }
+      const match = this._mapFootballMatch(found.rows[0]);
+      if (match.status === 'cancelled') {
+        throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
+      }
+      const score = football.validateScore(homeGoals, awayGoals);
+      if (match.status === 'settled') {
+        if (
+          match.score &&
+          match.score.homeGoals === score.homeGoals &&
+          match.score.awayGoals === score.awayGoals
+        ) {
+          const allRes = await client.query(
+            'select * from football_bets where match_id = $1',
+            [matchId],
+          );
+          const all = allRes.rows.map((row) => this._mapFootballBet(row));
+          const won = all.filter((bet) => bet.status === 'won');
+          const lost = all.filter((bet) => bet.status === 'lost');
+          return {
+            match,
+            settledBets: won.length + lost.length,
+            wonBets: won.length,
+            lostBets: lost.length,
+            totalPayoutGNF: won.reduce((sum, bet) => sum + bet.payoutGNF, 0),
+            duplicated: true,
+          };
+        }
+        throw new ApiError(
+          'match_already_settled',
+          'Ce match est déjà réglé avec un autre score',
+          409,
+        );
+      }
+
+      const pendingRes = await client.query(
+        `select * from football_bets
+          where match_id = $1 and status = 'pending'
+          for update`,
+        [matchId],
+      );
+      let wonBets = 0;
+      let lostBets = 0;
+      let totalPayoutGNF = 0;
+      for (const row of pendingRes.rows) {
+        const bet = this._mapFootballBet(row);
+        if (football.selectionWins(bet, score)) {
+          const payout = football.footballPayoutGNF(bet.stakeGNF, bet.oddsMilli);
+          const balance = await this._lockWallet(client, bet.userId);
+          const balanceAfterGNF = balance + payout;
+          await client.query(
+            `update wallets
+                set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+              where user_id = $2`,
+            [payout, bet.userId],
+          );
+          const payoutTransactionId = newId('tx');
+          await client.query(
+            `insert into transactions
+               (id, user_id, kind, amount_gnf, status, reference,
+                idempotency_key, settled_at)
+             values ($1, $2, 'football_bet', $3::bigint, 'completed',
+                     'football', $4, now())`,
+            [payoutTransactionId, bet.userId, payout, `${bet.id}:payout`],
+          );
+          await client.query(
+            `update football_bets
+                set status = 'won',
+                    payout_gnf = $2::bigint,
+                    net_gnf = $2::bigint - stake_gnf,
+                    balance_after_gnf = $3::bigint,
+                    payout_transaction_id = $4,
+                    settled_at = now()
+              where id = $1`,
+            [bet.id, payout, balanceAfterGNF, payoutTransactionId],
+          );
+          wonBets += 1;
+          totalPayoutGNF += payout;
+        } else {
+          await client.query(
+            `update football_bets
+                set status = 'lost',
+                    payout_gnf = 0,
+                    net_gnf = -stake_gnf,
+                    settled_at = now()
+              where id = $1`,
+            [bet.id],
+          );
+          lostBets += 1;
+        }
+      }
+
+      const updated = await client.query(
+        `update football_matches
+            set status = 'settled',
+                home_goals = $2,
+                away_goals = $3,
+                settled_at = now(),
+                updated_at = now()
+          where id = $1
+          returning *`,
+        [matchId, score.homeGoals, score.awayGoals],
+      );
+      return {
+        match: this._mapFootballMatch(updated.rows[0]),
+        settledBets: wonBets + lostBets,
+        wonBets,
+        lostBets,
+        totalPayoutGNF,
+        duplicated: false,
+      };
+    });
+  }
+
+  async cancelFootballMatch(matchId, { reason = null } = {}) {
+    const cancelReason = football.normalizeCancelReason(reason);
+    return withTransaction(this.pool, async (client) => {
+      const found = await client.query(
+        'select * from football_matches where id = $1 for update',
+        [matchId],
+      );
+      if (!found.rowCount) {
+        throw new ApiError('match_not_found', 'Match inconnu', 404);
+      }
+      const match = this._mapFootballMatch(found.rows[0]);
+      if (match.status === 'settled') {
+        throw new ApiError(
+          'match_already_settled',
+          'Un match réglé ne peut plus être annulé',
+          409,
+        );
+      }
+      if (match.status === 'cancelled') {
+        const refundedRes = await client.query(
+          `select stake_gnf from football_bets
+            where match_id = $1 and status = 'refunded'`,
+          [matchId],
+        );
+        return {
+          match,
+          refundedBets: refundedRes.rowCount ?? 0,
+          refundedGNF: refundedRes.rows.reduce(
+            (sum, row) => sum + Number(row.stake_gnf),
+            0,
+          ),
+          duplicated: true,
+        };
+      }
+
+      const pendingRes = await client.query(
+        `select * from football_bets
+          where match_id = $1 and status = 'pending'
+          for update`,
+        [matchId],
+      );
+      let refundedBets = 0;
+      let refundedGNF = 0;
+      for (const row of pendingRes.rows) {
+        const bet = this._mapFootballBet(row);
+        const balance = await this._lockWallet(client, bet.userId);
+        const balanceAfterGNF = balance + bet.stakeGNF;
+        await client.query(
+          `update wallets
+              set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+            where user_id = $2`,
+          [bet.stakeGNF, bet.userId],
+        );
+        const refundTransactionId = newId('tx');
+        await client.query(
+          `insert into transactions
+             (id, user_id, kind, amount_gnf, status, reference,
+              idempotency_key, settled_at)
+           values ($1, $2, 'football_bet', $3::bigint, 'completed',
+                   'football', $4, now())`,
+          [refundTransactionId, bet.userId, bet.stakeGNF, `${bet.id}:refund`],
+        );
+        await client.query(
+          `update football_bets
+              set status = 'refunded',
+                  payout_gnf = stake_gnf,
+                  net_gnf = 0,
+                  balance_after_gnf = $2::bigint,
+                  payout_transaction_id = $3,
+                  settled_at = now()
+            where id = $1`,
+          [bet.id, balanceAfterGNF, refundTransactionId],
+        );
+        refundedBets += 1;
+        refundedGNF += bet.stakeGNF;
+      }
+
+      const updated = await client.query(
+        `update football_matches
+            set status = 'cancelled',
+                cancelled_at = now(),
+                cancel_reason = $2,
+                updated_at = now()
+          where id = $1
+          returning *`,
+        [matchId, cancelReason],
+      );
+      return {
+        match: this._mapFootballMatch(updated.rows[0]),
+        refundedBets,
+        refundedGNF,
+        duplicated: false,
+      };
     });
   }
 }

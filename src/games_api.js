@@ -188,6 +188,28 @@ function createGamesApi({ games, store }) {
     }),
   );
 
+  // Nulle : proposition (`offer`), acceptation (`accept`) ou refus (`decline`).
+  // Le serveur applique la règle et archive la partie si elle se termine.
+  router.post(
+    '/games/:id/draw',
+    route(async (req, res) => {
+      const user = await requireUser(req);
+      const action = req.body?.action;
+      let state;
+      if (action === 'offer') {
+        state = games.offerDraw(req.params.id, user.id);
+      } else if (action === 'accept' || action === 'decline') {
+        state = games.respondDraw(req.params.id, user.id, action === 'accept');
+      } else {
+        throw new GameError(
+          'Action invalide : utilisez offer, accept ou decline.',
+          'invalid_draw_action',
+        );
+      }
+      sendState(res, state);
+    }),
+  );
+
   // Quitter une partie en attente l'annule ; une partie en cours doit être
   // abandonnée explicitement (route ci-dessus).
   router.post(

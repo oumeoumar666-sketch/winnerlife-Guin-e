@@ -4,8 +4,8 @@
 //
 // Le client n'envoie qu'un départ, une arrivée et éventuellement une pièce de
 // promotion ; c'est ce module qui vérifie la légalité, détecte l'échec et mat,
-// les nulles et tient l'historique. Il expose la même interface que le moteur
-// de dames pour que `games.js` reste générique.
+// les nulles et tient l'historique. Il expose l'interface attendue par
+// `games.js` (moteur de parties en ligne).
 //
 // Représentation : tableau de 64 cases, index 0 = a1, 7 = h1, 56 = a8,
 // 63 = h8. Les pièces blanches sont en majuscules, les noires en minuscules.
@@ -30,6 +30,7 @@ const REASON = Object.freeze({
   TIMEOUT: 'timeout',
   RESIGNATION: 'resignation',
   ABANDONMENT: 'abandonment',
+  AGREEMENT: 'agreement',
 });
 
 const BOARD_SIZE = 8;
@@ -98,6 +99,13 @@ function indexOf(row, col) {
   return row * BOARD_SIZE + col;
 }
 
+const FILES = 'abcdefgh';
+
+/** Nom algébrique d'une case : 0 → `a1`, 63 → `h8`. */
+function squareName(index) {
+  return `${FILES[colOf(index)]}${rowOf(index) + 1}`;
+}
+
 function inBoard(row, col) {
   return row >= 0 && row < BOARD_SIZE && col >= 0 && col < BOARD_SIZE;
 }
@@ -132,7 +140,7 @@ function pawnPromotionRow(side) {
   return side === SIDE_WHITE ? 7 : 0;
 }
 
-/** Résultat complet d'une partie : même forme que celui des dames. */
+/** Résultat complet d'une partie (statut, raison, vainqueur, compteur de coups). */
 class Outcome {
   constructor(status, reason) {
     this.status = status;
@@ -323,8 +331,9 @@ class ChessGame {
     if (move.from === move.to) return false;
 
     const requestedPromotion = normalizePromotion(move.promotion);
-    const candidates = this._legalMovesFrom(move.from).filter(
-      (candidate) => candidate.to === move.to,
+    const legalMoves = this._allLegalMoves();
+    const candidates = legalMoves.filter(
+      (candidate) => candidate.from === move.from && candidate.to === move.to,
     );
     if (candidates.length === 0) return false;
 
@@ -345,7 +354,7 @@ class ChessGame {
     }
     if (!match) return false;
 
-    this._applyMove(match);
+    this._applyMove(match, legalMoves);
     return true;
   }
 
@@ -357,6 +366,12 @@ class ChessGame {
       loser === SIDE_WHITE ? STATUS.BLACK_WINS : STATUS.WHITE_WINS,
       reason,
     );
+  }
+
+  /** Nulle par accord mutuel des deux joueurs. */
+  agreeDraw(reason = REASON.AGREEMENT) {
+    if (this._outcome.isOver) return;
+    this._outcome = new Outcome(STATUS.DRAW, reason);
   }
 
   toJSON() {
@@ -663,11 +678,14 @@ class ChessGame {
   // Application d'un coup
   // -------------------------------------------------------------------
 
-  _applyMove(move) {
+  _applyMove(move, legalMoves = null) {
     const mover = this.sideToMove;
     const piece = move.piece;
     const captured = move.captured ?? null;
     const isPawn = typeOf(piece) === 'P';
+    // La notation algébrique se calcule sur la position d'avant le coup
+    // (lever d'ambiguïté), puis reçoit le suffixe d'échec après application.
+    const sanBase = this._sanBase(move, legalMoves);
 
     this._applyMoveToCells(this._cells, move);
     this._updateCastlingRights(move, captured);
@@ -690,6 +708,15 @@ class ChessGame {
       to: move.to,
       ...(move.promotion ? { promotion: move.promotion } : {}),
     };
+
+    const key = this._positionKey;
+    this._positionCounts.set(key, (this._positionCounts.get(key) ?? 0) + 1);
+    this._outcome = this._computeOutcome();
+
+    let suffix = '';
+    if (this._outcome.reason === REASON.CHECKMATE) suffix = '#';
+    else if (this.inCheck(this.sideToMove)) suffix = '+';
+
     this._history.push({
       from: move.from,
       to: move.to,
@@ -697,11 +724,52 @@ class ChessGame {
       captured,
       promotion: move.promotion ?? null,
       flags: move.flags,
+      san: `${sanBase}${suffix}`,
     });
+  }
 
-    const key = this._positionKey;
-    this._positionCounts.set(key, (this._positionCounts.get(key) ?? 0) + 1);
-    this._outcome = this._computeOutcome();
+  /**
+   * Notation algébrique abrégée (SAN) sans le suffixe +/# : `Nbd2`, `exd5`,
+   * `e8=Q`, `O-O`… Le roi n'a jamais besoin de lever d'ambiguïté (un seul roi
+   * par camp) et les règles interdisent deux rois ; on garde quand même le
+   * calcul générique par sécurité.
+   */
+  _sanBase(move, legalMoves = null) {
+    if (move.flags === 'castleKingside') return 'O-O';
+    if (move.flags === 'castleQueenside') return 'O-O-O';
+
+    const type = typeOf(move.piece);
+    const destination = squareName(move.to);
+    const isCapture = move.captured !== null && move.captured !== undefined;
+
+    if (type === 'P') {
+      const files = isCapture ? `${FILES[colOf(move.from)]}x` : '';
+      const promotion = move.promotion ? `=${move.promotion}` : '';
+      return `${files}${destination}${promotion}`;
+    }
+
+    const moves = legalMoves ?? this._allLegalMoves();
+    const rivals = moves.filter(
+      (candidate) =>
+        candidate.from !== move.from &&
+        candidate.to === move.to &&
+        candidate.piece === move.piece,
+    );
+
+    let disambiguation = '';
+    if (rivals.length > 0) {
+      const sameFile = rivals.some(
+        (rival) => colOf(rival.from) === colOf(move.from),
+      );
+      const sameRank = rivals.some(
+        (rival) => rowOf(rival.from) === rowOf(move.from),
+      );
+      if (!sameFile) disambiguation = FILES[colOf(move.from)];
+      else if (!sameRank) disambiguation = String(rowOf(move.from) + 1);
+      else disambiguation = `${FILES[colOf(move.from)]}${rowOf(move.from) + 1}`;
+    }
+
+    return `${type}${disambiguation}${isCapture ? 'x' : ''}${destination}`;
   }
 
   _applyMoveToCells(cells, move) {
@@ -887,5 +955,6 @@ module.exports = {
   SIDE_BLACK,
   CELL_COUNT,
   opponentOf,
+  squareName,
   RuleError,
 };

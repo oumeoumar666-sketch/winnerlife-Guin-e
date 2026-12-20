@@ -69,6 +69,18 @@ function attachRealtime({ io, games, store, disconnectGraceMs = 30_000 }) {
         move: event.move,
         moveCount: event.state.moveCount,
       });
+    } else if (event.type === 'draw_offer') {
+      io.to(room).emit('draw_offer', {
+        gameId: event.gameId,
+        by: event.by,
+        side: event.side,
+      });
+    } else if (event.type === 'draw_declined') {
+      io.to(room).emit('draw_declined', {
+        gameId: event.gameId,
+        by: event.by,
+        side: event.side,
+      });
     } else if (event.type === 'finished') {
       io.to(room).emit('game_over', {
         gameId: event.gameId,
@@ -210,6 +222,33 @@ function attachRealtime({ io, games, store, disconnectGraceMs = 30_000 }) {
     socket.on('game_resign', (payload = {}, ack) => {
       try {
         const state = games.resign(String(payload?.gameId ?? ''), requireUser());
+        reply(ack, { success: true, game: state });
+      } catch (error) {
+        fail(ack, error);
+      }
+    });
+
+    // Nulle : proposition, acceptation ou refus. Le serveur reste seul juge
+    // de la fin de partie et diffuse le nouvel état à la salle.
+    socket.on('game_draw', (payload = {}, ack) => {
+      try {
+        const gameId = String(payload?.gameId ?? '');
+        const userId = requireUser();
+        const action = String(payload?.action ?? 'offer');
+        let state;
+        if (action === 'offer') {
+          state = games.offerDraw(gameId, userId);
+        } else if (action === 'accept') {
+          state = games.respondDraw(gameId, userId, true);
+        } else if (action === 'decline') {
+          state = games.respondDraw(gameId, userId, false);
+        } else {
+          throw new GameError(
+            'Action de nulle inconnue.',
+            'invalid_draw_action',
+            400,
+          );
+        }
         reply(ack, { success: true, game: state });
       } catch (error) {
         fail(ack, error);
