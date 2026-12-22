@@ -156,6 +156,54 @@ function serializeKyc(submission) {
   };
 }
 
+/** Configuration globale : vue administrateur (avec l'auteur de la dernière modification). */
+function serializeAppConfig(config) {
+  return {
+    maintenanceEnabled: Boolean(config.maintenanceEnabled),
+    maintenanceMessage: config.maintenanceMessage ?? null,
+    announcement: config.announcement ?? '',
+    games: { ...(config.games ?? {}) },
+    updatedAt: iso(config.updatedAt),
+    updatedBy: config.updatedBy ?? null,
+  };
+}
+
+/** Configuration globale : vue publique, sans l'identité de l'administrateur. */
+function serializePublicAppConfig(config) {
+  return {
+    maintenanceEnabled: Boolean(config.maintenanceEnabled),
+    maintenanceMessage: config.maintenanceMessage ?? null,
+    announcement: config.announcement ?? '',
+    games: { ...(config.games ?? {}) },
+    updatedAt: iso(config.updatedAt),
+  };
+}
+
+/** Partie archivée telle qu'exposée dans la fiche joueur administrateur. */
+function serializePlayerGame(game) {
+  const toTimestamp = (value) => {
+    if (value == null) return null;
+    if (value instanceof Date) return value.toISOString();
+    if (typeof value === 'number') return new Date(value).toISOString();
+    return value;
+  };
+  return {
+    id: game.id,
+    game: game.game,
+    whiteUserId: game.whiteUserId ?? null,
+    blackUserId: game.blackUserId ?? null,
+    whiteName: game.whiteName ?? null,
+    blackName: game.blackName ?? null,
+    resultStatus: game.resultStatus,
+    resultReason: game.resultReason,
+    winner: game.winner ?? null,
+    moveCount: game.moveCount ?? 0,
+    startedAt: toTimestamp(game.startedAt),
+    finishedAt: toTimestamp(game.finishedAt),
+    createdAt: toTimestamp(game.createdAt),
+  };
+}
+
 function idempotencyKeyOf(req) {
   return req.get('idempotency-key') ?? req.body?.idempotencyKey ?? null;
 }
@@ -204,6 +252,10 @@ function createApi({
   notifyAviator = null,
   firebase = null,
   firebasePublicConfig = null,
+  // Proxy vers le service Python d'IA autonome (voir src/ai_proxy.js).
+  // Null quand AI_SERVICE_URL n'est pas configuré : les routes /admin/ai
+  // répondent alors 503 ai_disabled.
+  ai = null,
 }) {
   const router = express.Router();
 
@@ -349,6 +401,69 @@ function createApi({
     }
   };
 
+  // --- Pilotage global : maintenance et activation des jeux ---------------
+  //
+  // Les réglages viennent de Gestion WinnerLife (table `app_settings`). Les
+  // routes publiques de configuration restent accessibles pendant une
+  // maintenance pour que l'application joueur puisse afficher le message ;
+  // l'administration n'est jamais bloquée.
+
+  const PUBLIC_DURING_MAINTENANCE = new Set([
+    '/health',
+    '/auth/config',
+    '/settings/public',
+    '/payments/config',
+    '/football/config',
+    '/casino/config',
+  ]);
+
+  router.use(async (req, res, next) => {
+    try {
+      if (req.path === '/admin' || req.path.startsWith('/admin/')) return next();
+      if (req.method === 'GET' && PUBLIC_DURING_MAINTENANCE.has(req.path)) {
+        return next();
+      }
+      const config = await store.getAppConfig();
+      if (!config.maintenanceEnabled) return next();
+      return res.status(503).json({
+        success: false,
+        error:
+          config.maintenanceMessage ||
+          'L’application est momentanément en maintenance.',
+        code: 'maintenance',
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  const GAME_LABELS = {
+    football: 'Paris sportifs',
+    roulette: 'Roulette',
+    slots: 'Machines à sous',
+    aviator: 'Aviator',
+    chess: 'Échecs',
+    tournaments: 'Tournois',
+  };
+
+  /** Refuse l'action quand l'administrateur a désactivé le jeu concerné. */
+  const requireGame = (key) => async (req, res, next) => {
+    try {
+      const config = await store.getAppConfig();
+      if (config.games && config.games[key] === false) {
+        return res.status(403).json({
+          success: false,
+          error: `${GAME_LABELS[key] ?? 'Ce jeu'} est temporairement désactivé.`,
+          code: 'game_disabled',
+          game: key,
+        });
+      }
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  };
+
   router.get('/health', (req, res) => {
     res.json({
       success: true,
@@ -377,6 +492,18 @@ function createApi({
       firebaseLoginEnabled: Boolean(firebase?.enabled),
       firebase: firebase?.enabled ? firebasePublicConfig : null,
     });
+  });
+
+  // Réglages globaux décidés par l'administration : l'application joueur les
+  // lit au démarrage pour afficher l'annonce, un éventuel bandeau de
+  // maintenance et masquer/désactiver les jeux fermés. Aucune donnée sensible.
+  router.get('/settings/public', async (req, res, next) => {
+    try {
+      const config = await store.getAppConfig();
+      res.json({ success: true, ...serializePublicAppConfig(config) });
+    } catch (error) {
+      next(error);
+    }
   });
 
   // --- Authentification par e-mail ----------------------------------------
@@ -764,7 +891,7 @@ function createApi({
     }
   });
 
-  router.post('/tournaments/:id/join', requireAuth, async (req, res, next) => {
+  router.post('/tournaments/:id/join', requireAuth, requireGame('tournaments'), async (req, res, next) => {
     try {
       const result = await store.joinTournament({
         userId: req.user.id,
@@ -796,7 +923,7 @@ function createApi({
     });
   });
 
-  router.post('/casino/roulette/bet', requireAuth, async (req, res, next) => {
+  router.post('/casino/roulette/bet', requireAuth, requireGame('roulette'), async (req, res, next) => {
     try {
       const outcome = casino.playRoulette(req.body);
       const stored = await store.placeCasinoBet({
@@ -813,7 +940,7 @@ function createApi({
     }
   });
 
-  router.post('/casino/slots/spin', requireAuth, async (req, res, next) => {
+  router.post('/casino/slots/spin', requireAuth, requireGame('slots'), async (req, res, next) => {
     try {
       const outcome = casino.playSlots(req.body);
       const stored = await store.placeCasinoBet({
@@ -849,7 +976,9 @@ function createApi({
     }
   });
 
-  router.post('/casino/aviator/bet', requireAuth, async (req, res, next) => {
+  // Seule la prise de pari est fermée quand Aviator est désactivé : les
+  // joueurs déjà en vol doivent pouvoir encaisser leur gain.
+  router.post('/casino/aviator/bet', requireAuth, requireGame('aviator'), async (req, res, next) => {
     try {
       if (!aviator) {
         throw new ApiError(
@@ -996,7 +1125,7 @@ function createApi({
     res.json({ success: true, ...football.publicConfig() });
   });
 
-  router.get('/football/matches', async (req, res, next) => {
+  router.get('/football/matches', requireGame('football'), async (req, res, next) => {
     try {
       const matches = await store.listFootballMatches({
         status: req.query.status ?? null,
@@ -1011,7 +1140,7 @@ function createApi({
     }
   });
 
-  router.get('/football/matches/:id', async (req, res, next) => {
+  router.get('/football/matches/:id', requireGame('football'), async (req, res, next) => {
     try {
       const match = await store.getFootballMatch(req.params.id);
       if (!match) {
@@ -1031,8 +1160,8 @@ function createApi({
       const balanceGNF = await store.getWallet(req.user.id);
       res.json({
         success: true,
-        bets: entries.map(({ bet, match }) =>
-          football.serializeFootballBet(bet, { match }),
+        bets: entries.map(({ bet, match, matches }) =>
+          football.serializeFootballBet(bet, { match, matchesById: matches }),
         ),
         balanceGNF,
       });
@@ -1041,7 +1170,7 @@ function createApi({
     }
   });
 
-  router.post('/football/bets', requireAuth, async (req, res, next) => {
+  router.post('/football/bets', requireAuth, requireGame('football'), async (req, res, next) => {
     try {
       const stored = await store.placeFootballBet({
         userId: req.user.id,
@@ -1055,6 +1184,27 @@ function createApi({
         success: true,
         bet: football.serializeFootballBet(stored.bet),
         match: football.serializeFootballMatch(stored.match),
+        newBalanceGNF: stored.balanceGNF,
+        duplicated: stored.duplicated,
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/football/combos', requireAuth, requireGame('football'), async (req, res, next) => {
+    try {
+      const stored = await store.placeFootballCombo({
+        userId: req.user.id,
+        selections: req.body?.selections,
+        amountGNF: req.body?.amountGNF,
+        idempotencyKey: idempotencyKeyOf(req),
+      });
+      res.json({
+        success: true,
+        bet: football.serializeFootballBet(stored.bet, {
+          matchesById: stored.matches,
+        }),
         newBalanceGNF: stored.balanceGNF,
         duplicated: stored.duplicated,
       });
@@ -1323,6 +1473,102 @@ function createApi({
     },
   );
 
+  // Fiche complète d'un joueur : identité, KYC, portefeuille, transactions,
+  // paris football et historique des parties d'échecs.
+  router.get('/admin/players/:id', requireAdmin, async (req, res, next) => {
+    try {
+      const detail = await store.getPlayerDetail(req.params.id, {
+        limit: req.query.limit,
+      });
+      res.json({
+        success: true,
+        player: serializePlayer(detail.player),
+        kyc: serializeKyc(detail.kyc),
+        kycSubmissions: detail.kycSubmissions.map(serializeKyc),
+        transactions: detail.transactions.map(serializeAdminTransaction),
+        footballBets: detail.footballBets.map(({ bet, match, matches }) =>
+          football.serializeFootballBet(bet, { match, matchesById: matches }),
+        ),
+        footballStats: detail.footballStats,
+        games: detail.games.map(serializePlayerGame),
+      });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // Ajustement manuel de solde : crédit ou débit motivé, idempotent, toujours
+  // tracé dans le journal comptable (`admin_adjustment`) et dans l'audit.
+  router.post(
+    '/admin/players/:id/balance',
+    requireAdmin,
+    auditAdmin('player.balance_adjust', 'player'),
+    async (req, res, next) => {
+      try {
+        const direction = req.body?.direction;
+        const result = await store.adjustPlayerBalance({
+          userId: req.params.id,
+          direction,
+          amountGNF: req.body?.amountGNF,
+          reason: req.body?.reason,
+          idempotencyKey: idempotencyKeyOf(req),
+        });
+        const player = await store.getPlayer(req.params.id);
+        const transaction = serializeAdminTransaction({
+          ...result.transaction,
+          phone: player.phone,
+          displayName: player.displayName,
+        });
+        await recordAudit(req, res, {
+          details: {
+            direction: direction === 'debit' ? 'debit' : 'credit',
+            amountGNF: Math.abs(result.transaction.amountGNF),
+            reason: result.transaction.reference ?? null,
+            transactionId: result.transaction.id,
+            newBalanceGNF: result.balanceGNF,
+            duplicated: result.duplicated,
+          },
+        });
+        res.json({
+          success: true,
+          transaction,
+          newBalanceGNF: result.balanceGNF,
+          balanceGNF: result.balanceGNF,
+          duplicated: result.duplicated,
+          message: result.duplicated
+            ? 'Ajustement déjà enregistré'
+            : direction === 'debit'
+              ? 'Solde débité'
+              : 'Solde crédité',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // Déconnecte le joueur partout : son jeton de session devient invalide.
+  router.post(
+    '/admin/players/:id/revoke-sessions',
+    requireAdmin,
+    auditAdmin('player.sessions_revoke', 'player'),
+    async (req, res, next) => {
+      try {
+        const result = await store.revokePlayerSessions(req.params.id);
+        await recordAudit(req, res, { details: { revoked: result.revoked } });
+        res.json({
+          success: true,
+          revoked: result.revoked,
+          message: result.revoked
+            ? 'Sessions révoquées : le joueur devra se reconnecter'
+            : 'Aucune session active à révoquer',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   // --- Administration : tournois -----------------------------------------
 
   router.post('/admin/tournaments', requireAdmin, auditAdmin('tournament.create', 'tournament'), async (req, res, next) => {
@@ -1441,6 +1687,49 @@ function createApi({
     }
   });
 
+  // Import idempotent d'un match par le service IA (source externe) : créé
+  // s'il est inconnu, mis à jour tant qu'il est ouvert, jamais rouvert une
+  // fois réglé ou annulé. `startsAt` peut être passé pour un match en direct.
+  router.post(
+    '/admin/football/matches/import',
+    requireAdmin,
+    auditAdmin('football.match.import', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const result = await store.importFootballMatch(req.body ?? {});
+        if (res.locals.audit) res.locals.audit.targetId = result.match.id;
+        await recordAudit(req, res, {
+          statusCode: result.created ? 201 : 200,
+          details: {
+            source: result.match.source,
+            externalId: result.match.externalId,
+            created: result.created,
+            homeTeam: result.match.homeTeam,
+            awayTeam: result.match.awayTeam,
+            status: result.match.status,
+            startsAt: iso(result.match.startsAt),
+            aiManaged: Boolean(result.match.aiManaged),
+            live: result.match.live
+              ? {
+                  homeGoals: result.match.live.homeGoals,
+                  awayGoals: result.match.live.awayGoals,
+                  minute: result.match.live.minute,
+                }
+              : null,
+          },
+        });
+        res.status(result.created ? 201 : 200).json({
+          success: true,
+          match: football.serializeFootballMatch(result.match),
+          created: result.created,
+          message: result.created ? 'Match importé' : 'Match importé (mis à jour)',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   router.post(
     '/admin/football/matches',
     requireAdmin,
@@ -1515,8 +1804,11 @@ function createApi({
         res.json({
           success: true,
           match: football.serializeFootballMatch(match),
-          bets: entries.map(({ bet, displayName }) => ({
-            ...football.serializeFootballBet(bet),
+          bets: entries.map(({ bet, displayName, match, matches }) => ({
+            ...football.serializeFootballBet(bet, {
+              match,
+              matchesById: matches,
+            }),
             displayName: displayName ?? null,
           })),
         });
@@ -1604,6 +1896,7 @@ function createApi({
           details: {
             refundedBets: result.refundedBets,
             refundedGNF: result.refundedGNF,
+            voidedComboLegs: result.voidedComboLegs ?? 0,
             duplicated: result.duplicated,
             reason: result.match.cancelReason ?? null,
           },
@@ -1613,6 +1906,7 @@ function createApi({
           match: football.serializeFootballMatch(result.match),
           refundedBets: result.refundedBets,
           refundedGNF: result.refundedGNF,
+          voidedComboLegs: result.voidedComboLegs ?? 0,
           duplicated: result.duplicated,
           message: result.duplicated
             ? 'Match déjà annulé'
@@ -1622,6 +1916,240 @@ function createApi({
         next(error);
       }
     },
+  );
+
+  // Score en direct poussé par le service IA : ferme les paris et expose le
+  // score courant au joueur sans toucher aux soldes ni aux paris en attente.
+  router.post(
+    '/admin/football/matches/:id/live',
+    requireAdmin,
+    auditAdmin('football.match.live', 'football_match'),
+    async (req, res, next) => {
+      try {
+        const result = await store.setFootballMatchLive(
+          req.params.id,
+          req.body ?? {},
+        );
+        await recordAudit(req, res, {
+          details: {
+            status: result.match.status,
+            live: result.match.live
+              ? {
+                  homeGoals: result.match.live.homeGoals,
+                  awayGoals: result.match.live.awayGoals,
+                  minute: result.match.live.minute,
+                  period: result.match.live.period,
+                }
+              : null,
+          },
+        });
+        res.json({
+          success: true,
+          match: football.serializeFootballMatch(result.match),
+          message: 'Score en direct mis à jour',
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // --- Administration : IA autonome (service Python séparé) ---------------
+  //
+  // Les routes /api/admin/ai/... relaient vers le service Python
+  // (AI_SERVICE_URL) avec le jeton de service. Le jeton administrateur de
+  // Gestion WinnerLife reste le seul exposé au navigateur ; chaque action de
+  // contrôle (pause, reprise, scan, réglages) est inscrite au journal d'audit.
+
+  const aiDisabled = (res) =>
+    res.status(503).json({
+      success: false,
+      error:
+        'Service IA autonome non configuré (AI_SERVICE_URL absent côté backend).',
+      code: 'ai_disabled',
+    });
+
+  router.get('/admin/ai/status', requireAdmin, async (req, res, next) => {
+    if (!ai) return aiDisabled(res);
+    try {
+      res.json(await ai.status());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/ai/actions', requireAdmin, async (req, res, next) => {
+    if (!ai) return aiDisabled(res);
+    try {
+      res.json(
+        await ai.actions({
+          limit: req.query.limit,
+          action: req.query.action,
+          success: req.query.success,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/ai/events', requireAdmin, async (req, res, next) => {
+    if (!ai) return aiDisabled(res);
+    try {
+      res.json(await ai.events({ limit: req.query.limit }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/ai/config', requireAdmin, async (req, res, next) => {
+    if (!ai) return aiDisabled(res);
+    try {
+      res.json(await ai.getConfig());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.patch(
+    '/admin/ai/config',
+    requireAdmin,
+    auditAdmin('ai.config.update', 'ai_service', {
+      targetId: () => 'autonomous',
+    }),
+    async (req, res, next) => {
+      if (!ai) return aiDisabled(res);
+      try {
+        const result = await ai.updateConfig(req.body ?? {});
+        await recordAudit(req, res, {
+          details: {
+            fields: Object.keys(req.body ?? {}),
+            config: result.config ?? result,
+          },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/ai/pause',
+    requireAdmin,
+    auditAdmin('ai.pause', 'ai_service', {
+      targetId: () => 'autonomous',
+    }),
+    async (req, res, next) => {
+      if (!ai) return aiDisabled(res);
+      try {
+        const result = await ai.pause();
+        await recordAudit(req, res, {
+          details: { paused: result.paused ?? true },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/ai/resume',
+    requireAdmin,
+    auditAdmin('ai.resume', 'ai_service', {
+      targetId: () => 'autonomous',
+    }),
+    async (req, res, next) => {
+      if (!ai) return aiDisabled(res);
+      try {
+        const result = await ai.resume();
+        await recordAudit(req, res, {
+          details: { paused: result.paused ?? false },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/ai/run',
+    requireAdmin,
+    auditAdmin('ai.run', 'ai_service', {
+      targetId: () => 'autonomous',
+    }),
+    async (req, res, next) => {
+      if (!ai) return aiDisabled(res);
+      try {
+        const result = await ai.run();
+        await recordAudit(req, res, {
+          details: { started: Boolean(result.started) },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // --- Administration : réglages globaux de l'application joueur ----------
+
+  router.get('/admin/settings', requireAdmin, async (req, res, next) => {
+    try {
+      const config = await store.getAppConfig();
+      res.json({ success: true, settings: serializeAppConfig(config) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  const updateSettingsHandler = async (req, res, next) => {
+    try {
+      const before = await store.getAppConfig();
+      const config = await store.updateAppConfig(req.body ?? {}, {
+        updatedBy: adminActor(req),
+      });
+      const disabledGames = Object.entries(config.games)
+        .filter(([, enabled]) => enabled === false)
+        .map(([key]) => key);
+      await recordAudit(req, res, {
+        details: {
+          fields: Object.keys(req.body ?? {}),
+          maintenanceEnabled: config.maintenanceEnabled,
+          previousMaintenanceEnabled: Boolean(before.maintenanceEnabled),
+          disabledGames,
+          announcementLength: (config.announcement ?? '').length,
+        },
+      });
+      res.json({
+        success: true,
+        settings: serializeAppConfig(config),
+        message: config.maintenanceEnabled
+          ? 'Réglages enregistrés : maintenance activée'
+          : 'Réglages enregistrés',
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  router.put(
+    '/admin/settings',
+    requireAdmin,
+    auditAdmin('settings.update', 'settings', {
+      targetId: () => 'default',
+    }),
+    updateSettingsHandler,
+  );
+  router.patch(
+    '/admin/settings',
+    requireAdmin,
+    auditAdmin('settings.update', 'settings', {
+      targetId: () => 'default',
+    }),
+    updateSettingsHandler,
   );
 
   // --- Administration : journal d'audit -----------------------------------

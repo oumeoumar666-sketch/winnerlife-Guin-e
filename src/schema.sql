@@ -263,17 +263,20 @@ create index if not exists admin_audit_target_idx
   on admin_audit_log (target_type, target_id, created_at desc);
 
 -- Paris sportifs football : matchs et cotes saisis manuellement par
--- l'administration (aucun fournisseur externe). Les marchés sont activables
--- par match (1X2, double chance, total de buts) ; cotes et ligne de buts sont
--- figées sur chaque pari au moment de la mise. Les cotes sont stockées en
--- millièmes entiers (1,85 → 1850) pour des gains sans flottant.
+-- l'administration ou importés par le service IA autonome (source publique
+-- ESPN, `source` + `external_id`). Les marchés sont activables par match
+-- (1X2, double chance, total de buts) ; cotes et ligne de buts sont figées
+-- sur chaque pari au moment de la mise. Les cotes sont stockées en millièmes
+-- entiers (1,85 → 1850) pour des gains sans flottant. Le score « live »
+-- (score courant, minute, période) est indicatif : seuls le score final et
+-- le statut réglé déterminent les gains.
 create table if not exists football_matches (
   id                      text primary key,
   home_team               text not null,
   away_team               text not null,
   competition             text,
   starts_at               timestamptz not null,
-  status                  text not null default 'open', -- open | closed | settled | cancelled
+  status                  text not null default 'open', -- open | closed | live | settled | cancelled
   match_result_enabled    boolean not null default true,
   double_chance_enabled   boolean not null default true,
   totals_enabled          boolean not null default true,
@@ -289,6 +292,14 @@ create table if not exists football_matches (
   home_goals              int,
   away_goals              int,
   cancel_reason           text,
+  source                  text,
+  external_id             text,
+  ai_managed              boolean not null default false,
+  live_home_goals         int,
+  live_away_goals         int,
+  live_minute             int,
+  live_period             text,
+  live_updated_at         timestamptz,
   closed_at               timestamptz,
   settled_at              timestamptz,
   cancelled_at            timestamptz,
@@ -296,8 +307,24 @@ create table if not exists football_matches (
   updated_at              timestamptz not null default now()
 );
 
+-- Migration des bases existantes (idempotente).
+alter table football_matches add column if not exists source text;
+alter table football_matches add column if not exists external_id text;
+alter table football_matches
+  add column if not exists ai_managed boolean not null default false;
+alter table football_matches add column if not exists live_home_goals int;
+alter table football_matches add column if not exists live_away_goals int;
+alter table football_matches add column if not exists live_minute int;
+alter table football_matches add column if not exists live_period text;
+alter table football_matches add column if not exists live_updated_at timestamptz;
+
 create index if not exists football_matches_status_idx
   on football_matches (status, starts_at);
+
+-- Un match importé est unique par (source, identifiant externe). Les matchs
+-- saisis manuellement ont source et external_id nuls (plusieurs NULL admis).
+create unique index if not exists football_matches_external_idx
+  on football_matches (source, external_id);
 
 create table if not exists football_bets (
   id                    text primary key,
@@ -326,6 +353,72 @@ create index if not exists football_bets_user_idx
 
 create index if not exists football_bets_match_idx
   on football_bets (match_id, status);
+
+-- Paris combinés : une mise unique pour 2 à 8 sélections sur des matchs
+-- différents. Chaque sélection (jambe) fige sa cote, sa ligne et son libellé.
+-- Le combiné est gagné si toutes les jambes gagnent (une jambe annulée compte
+-- comme cote 1,00) ; il est perdu dès qu'une jambe perd. Si toutes les jambes
+-- sont annulées, la mise est remboursée.
+create table if not exists football_combo_bets (
+  id                    text primary key,
+  user_id               text not null references users(id) on delete cascade,
+  selection_label       text not null,
+  -- Cote courante : cote initiale >= 1,01 ; recalculée sans les jambes
+  -- annulées et ramenée à 1,00 (1000) si toutes les jambes sont annulées.
+  odds_milli            int not null check (odds_milli >= 1000),
+  stake_gnf             bigint not null check (stake_gnf > 0),
+  status                text not null default 'pending', -- pending | won | lost | refunded
+  payout_gnf            bigint not null default 0 check (payout_gnf >= 0),
+  net_gnf               bigint not null default 0,
+  balance_after_gnf     bigint not null default 0 check (balance_after_gnf >= 0),
+  transaction_id        text references transactions(id),
+  payout_transaction_id text references transactions(id),
+  idempotency_key       text not null,
+  created_at            timestamptz not null default now(),
+  settled_at            timestamptz,
+  settled_by_match_id   text,
+  constraint football_combo_bets_idempotency unique (user_id, idempotency_key)
+);
+
+create index if not exists football_combo_bets_user_idx
+  on football_combo_bets (user_id, created_at desc);
+
+create index if not exists football_combo_bets_settled_idx
+  on football_combo_bets (settled_by_match_id);
+
+create table if not exists football_combo_legs (
+  id              text primary key,
+  combo_bet_id    text not null references football_combo_bets(id) on delete cascade,
+  match_id        text not null references football_matches(id) on delete cascade,
+  position        int not null,
+  market          text not null, -- matchResult | doubleChance | totals
+  selection       text not null,
+  selection_label text not null,
+  odds_milli      int not null check (odds_milli >= 1010),
+  line_milli      int,
+  status          text not null default 'pending', -- pending | won | lost | void
+  settled_at      timestamptz,
+  constraint football_combo_legs_match_unique unique (combo_bet_id, match_id),
+  constraint football_combo_legs_position_unique unique (combo_bet_id, position)
+);
+
+create index if not exists football_combo_legs_match_idx
+  on football_combo_legs (match_id, status);
+
+-- Réglages globaux de l'application joueur, pilotés depuis Gestion
+-- WinnerLife : maintenance, activation des jeux et annonce affichée à
+-- l'accueil. Une seule ligne (`id = 'default'`) ; l'absence de ligne
+-- correspond aux valeurs par défaut (aucune maintenance, tous les jeux
+-- actifs, aucune annonce).
+create table if not exists app_settings (
+  id                  text primary key,
+  maintenance_enabled boolean not null default false,
+  maintenance_message text,
+  announcement        text,
+  games               jsonb not null default '{}'::jsonb,
+  updated_at          timestamptz not null default now(),
+  updated_by          text
+);
 
 -- Tournoi d'échecs par défaut, pour que l'app ait quelque chose à afficher.
 insert into tournaments (id, name, game, format, entry_fee_gnf, max_players, rounds, move_time_ms, status)

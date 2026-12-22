@@ -27,6 +27,7 @@ const { createAviatorRealtime } = require('./src/aviator_realtime');
 const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
+const { createAiProxy } = require('./src/ai_proxy');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
@@ -134,6 +135,14 @@ async function buildServer(options = {}) {
     },
   });
 
+  // Service Python d'IA autonome (dossier ai/) : facultatif. Sans
+  // AI_SERVICE_URL, les routes /api/admin/ai/... répondent 503 ai_disabled et
+  // le reste de l'application fonctionne normalement.
+  const aiProxy = createAiProxy({
+    baseUrl: process.env.AI_SERVICE_URL,
+    token: process.env.AI_SERVICE_TOKEN ?? null,
+  });
+
   const api = createApi({
     store,
     adminToken,
@@ -146,6 +155,7 @@ async function buildServer(options = {}) {
     notifyAviator: (payload) => aviatorRealtime?.publish(payload),
     firebase: firebaseVerifier,
     firebasePublicConfig: firebaseConfig,
+    ai: aiProxy,
   });
   app.use('/api', api);
   app.use('/', api);
@@ -177,6 +187,26 @@ async function buildServer(options = {}) {
     // La reprise ne doit jamais empêcher le serveur de démarrer.
     console.error('[games] reprise impossible :', error);
   }
+
+  // Le jeu d'échecs peut être fermé depuis Gestion WinnerLife : on refuse
+  // alors toute lecture/écriture de partie. La maintenance globale est déjà
+  // appliquée en amont par le routeur de l'API (voir src/api.js).
+  app.use(['/api/games', '/games'], async (req, res, next) => {
+    try {
+      const config = await store.getAppConfig();
+      if (config.games && config.games.chess === false) {
+        return res.status(403).json({
+          success: false,
+          error: 'Échecs est temporairement désactivé.',
+          code: 'game_disabled',
+          game: 'chess',
+        });
+      }
+      return next();
+    } catch (error) {
+      return next(error);
+    }
+  });
 
   const gamesApi = createGamesApi({ games, store });
   app.use('/api', gamesApi);

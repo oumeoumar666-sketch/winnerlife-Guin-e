@@ -30,6 +30,12 @@ const FOOTBALL_MAX_ODDS_MILLI = 100000; // 100,00
 const FOOTBALL_MAX_GOALS = 30;
 const FOOTBALL_DEFAULT_TOTALS_LINE_MILLI = 2500; // 2,5 buts
 
+// Paris combinés : une sélection par match, de 2 à 8 matchs, cote totale
+// plafonnée à 1000,00 pour garder des gains maîtrisés.
+const FOOTBALL_COMBO_MIN_LEGS = 2;
+const FOOTBALL_COMBO_MAX_LEGS = 8;
+const FOOTBALL_MAX_COMBO_ODDS_MILLI = 1000000; // 1000,00
+
 function normalizeText(raw, { min, max, code, label }) {
   const text = String(raw ?? '')
     .replace(/\s+/g, ' ')
@@ -69,8 +75,106 @@ function normalizeCompetition(raw) {
   });
 }
 
-/** Convertit une date ISO en Date, obligatoirement postérieure à `now`. */
-function normalizeStartsAt(raw, { now = Date.now() } = {}) {
+/**
+ * Source externe d'un match importé (ex. `espn`). Les matchs saisis
+ * manuellement n'ont pas de source.
+ */
+function normalizeSource(raw) {
+  if (raw == null) return null;
+  const text = String(raw).replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!text) return null;
+  if (text.length < 2 || text.length > 40 || !/^[a-z0-9._-]+$/.test(text)) {
+    throw new ApiError(
+      'invalid_source',
+      'Source invalide (2 à 40 caractères alphanumériques)',
+    );
+  }
+  return text;
+}
+
+/** Identifiant du match chez la source externe (ex. identifiant ESPN). */
+function normalizeExternalId(raw) {
+  if (raw == null) return null;
+  const text = String(raw).replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  if (
+    text.length < 1 ||
+    text.length > 120 ||
+    /[\u0000-\u001f\u007f]/.test(text)
+  ) {
+    throw new ApiError(
+      'invalid_external_id',
+      'Identifiant externe invalide (120 caractères maximum)',
+    );
+  }
+  return text;
+}
+
+function parseLiveGoals(raw, label) {
+  if (raw === null || raw === undefined || raw === '') {
+    throw new ApiError(
+      'invalid_live_score',
+      `Score en direct invalide (${label})`,
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > FOOTBALL_MAX_GOALS) {
+    throw new ApiError(
+      'invalid_live_score',
+      `Score en direct invalide (${label}, 0 à ${FOOTBALL_MAX_GOALS})`,
+    );
+  }
+  return value;
+}
+
+/**
+ * État « en direct » poussé par le service IA : score courant, minute et
+ * période. La minute est indicative ; le score et le statut restent la seule
+ * autorité de règlement.
+ */
+function normalizeLiveState(input = {}, { now = Date.now() } = {}) {
+  if (input == null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new ApiError('invalid_live_state', 'État en direct invalide');
+  }
+  const homeGoals = parseLiveGoals(input.homeGoals, 'domicile');
+  const awayGoals = parseLiveGoals(input.awayGoals, 'extérieur');
+  let minute = null;
+  if (
+    input.minute !== undefined &&
+    input.minute !== null &&
+    input.minute !== ''
+  ) {
+    const value = Number(input.minute);
+    if (!Number.isInteger(value) || value < 0 || value > 130) {
+      throw new ApiError(
+        'invalid_live_minute',
+        'Minute en direct invalide (0 à 130)',
+      );
+    }
+    minute = value;
+  }
+  let period = null;
+  if (input.period !== undefined && input.period !== null) {
+    const text = String(input.period).replace(/\s+/g, ' ').trim();
+    if (text.length > 20 || /[\u0000-\u001f\u007f]/.test(text)) {
+      throw new ApiError('invalid_live_period', 'Période en direct invalide');
+    }
+    period = text || null;
+  }
+  return {
+    homeGoals,
+    awayGoals,
+    minute,
+    period,
+    updatedAt: new Date(now),
+  };
+}
+
+/**
+ * Convertit une date ISO en Date. Par défaut elle doit être postérieure à
+ * `now` ; l'import automatisé d'un match déjà en direct autorise le passé.
+ */
+function normalizeStartsAt(raw, { now = Date.now(), allowPast = false } = {}) {
   let date;
   if (raw instanceof Date) {
     date = new Date(raw.getTime());
@@ -82,7 +186,7 @@ function normalizeStartsAt(raw, { now = Date.now() } = {}) {
   if (Number.isNaN(date.getTime())) {
     throw new ApiError('invalid_starts_at', 'Date de début invalide');
   }
-  if (date.getTime() <= now) {
+  if (!allowPast && date.getTime() <= now) {
     throw new ApiError(
       'invalid_starts_at',
       'La date de début doit être dans le futur',
@@ -150,8 +254,10 @@ function emptyOddsMilli() {
  * Fusionne les marchés/cotes reçus avec l'état précédent (création ou mise à
  * jour). Retourne la forme canonique stockée :
  * `{ matchResult, doubleChance, totals, totalsLineMilli, oddsMilli }`.
+ * `allowEmpty` autorise un match sans marché : réservé à l'import d'un match
+ * déjà en direct (les paris sont alors fermés, aucun marché n'est proposé).
  */
-function resolveMarkets(body = {}, previous = null) {
+function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {}) {
   const isCreate = previous == null;
   const base = previous ?? {
     matchResult: false,
@@ -247,7 +353,7 @@ function resolveMarkets(body = {}, previous = null) {
       oddsMilli[selection] = value;
     }
   }
-  if (enabledCount === 0) {
+  if (enabledCount === 0 && !allowEmpty) {
     throw new ApiError(
       'no_markets',
       'Activez au moins un marché et renseignez ses cotes',
@@ -276,6 +382,82 @@ function normalizeBetSelection(marketRaw, selectionRaw) {
     );
   }
   return { market, selection };
+}
+
+/**
+ * Valide les sélections d'un pari combiné : 2 à 8 matchs, une seule
+ * sélection par match, marché et issue connus. La cote et le libellé sont
+ * figés plus tard par le stockage à partir de l'état serveur du match.
+ */
+function normalizeComboSelections(rawSelections) {
+  if (!Array.isArray(rawSelections)) {
+    throw new ApiError(
+      'invalid_combo',
+      'Sélections du combiné invalides : liste attendue',
+    );
+  }
+  if (rawSelections.length < FOOTBALL_COMBO_MIN_LEGS) {
+    throw new ApiError(
+      'combo_too_few_legs',
+      `Un combiné demande au moins ${FOOTBALL_COMBO_MIN_LEGS} sélections`,
+    );
+  }
+  if (rawSelections.length > FOOTBALL_COMBO_MAX_LEGS) {
+    throw new ApiError(
+      'combo_too_many_legs',
+      `Un combiné accepte ${FOOTBALL_COMBO_MAX_LEGS} sélections maximum`,
+    );
+  }
+  const seenMatches = new Set();
+  return rawSelections.map((entry) => {
+    if (entry == null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ApiError('invalid_combo', 'Sélection de combiné invalide');
+    }
+    const matchId =
+      typeof entry.matchId === 'string' ? entry.matchId.trim() : '';
+    if (!matchId || matchId.length > 128) {
+      throw new ApiError('invalid_combo', 'Identifiant de match invalide');
+    }
+    if (seenMatches.has(matchId)) {
+      throw new ApiError(
+        'combo_duplicate_match',
+        'Une seule sélection par match est autorisée dans un combiné',
+      );
+    }
+    seenMatches.add(matchId);
+    return { matchId, ...normalizeBetSelection(entry.market, entry.selection) };
+  });
+}
+
+/**
+ * Cote combinée en millièmes : produit exact des cotes (arrondi unique au
+ * millième le plus proche). Sans sélection active (toutes annulées), la cote
+ * vaut 1,00 (1000). Le calcul BigInt évite toute dérive flottante.
+ */
+function comboOddsMilli(legs) {
+  if (!Array.isArray(legs) || legs.length === 0) return 1000;
+  let numerator = 1n;
+  for (const leg of legs) {
+    const milli =
+      typeof leg === 'number'
+        ? leg
+        : leg && typeof leg === 'object'
+          ? leg.oddsMilli
+          : Number.NaN;
+    if (!Number.isInteger(milli) || milli <= 0) return 0;
+    numerator *= BigInt(milli);
+  }
+  const denominator = 1000n ** BigInt(legs.length - 1);
+  const rounded = (numerator + denominator / 2n) / denominator;
+  if (rounded > BigInt(Number.MAX_SAFE_INTEGER)) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  return Number(rounded);
+}
+
+/** Libellé figé d'un combiné. */
+function comboSelectionLabel(legsCount) {
+  return `Combiné ${legsCount} sélections`;
 }
 
 function normalizeBetAmount(value) {
@@ -400,6 +582,17 @@ function milliToOdds(milli) {
   return milli == null ? null : milli / 1000;
 }
 
+function serializeLiveState(live) {
+  if (!live) return null;
+  return {
+    homeGoals: live.homeGoals,
+    awayGoals: live.awayGoals,
+    minute: live.minute ?? null,
+    period: live.period ?? null,
+    updatedAt: toIso(live.updatedAt),
+  };
+}
+
 function serializeFootballMatch(match) {
   if (!match) return null;
   const markets = match.markets;
@@ -449,6 +642,10 @@ function serializeFootballMatch(match) {
     },
     score,
     result: score ? { outcome: footballOutcome(score) } : null,
+    live: serializeLiveState(match.live),
+    source: match.source ?? null,
+    externalId: match.externalId ?? null,
+    aiManaged: Boolean(match.aiManaged),
     createdAt: toIso(match.createdAt),
     updatedAt: toIso(match.updatedAt),
     closedAt: toIso(match.closedAt),
@@ -458,10 +655,74 @@ function serializeFootballMatch(match) {
   };
 }
 
-function serializeFootballBet(bet, { match = null } = {}) {
+function matchSummary(match) {
+  return {
+    id: match.id,
+    homeTeam: match.homeTeam,
+    awayTeam: match.awayTeam,
+    competition: match.competition ?? null,
+    startsAt: toIso(match.startsAt),
+    status: match.status,
+    score: match.score
+      ? { homeGoals: match.score.homeGoals, awayGoals: match.score.awayGoals }
+      : null,
+    live: serializeLiveState(match.live),
+  };
+}
+
+function serializeFootballBet(bet, { match = null, matchesById = null } = {}) {
   if (!bet) return null;
+  const isCombo = bet.type === 'combo' || Array.isArray(bet.legs);
+  if (isCombo) {
+    const legs = Array.isArray(bet.legs) ? bet.legs : [];
+    const legPayload = legs
+      .slice()
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+      .map((leg) => {
+        const legMatch =
+          leg.match ??
+          (matchesById instanceof Map
+            ? matchesById.get(leg.matchId)
+            : matchesById?.[leg.matchId]) ??
+          null;
+        return {
+          matchId: leg.matchId,
+          position: leg.position ?? 0,
+          market: leg.market,
+          selection: leg.selection,
+          selectionLabel: leg.selectionLabel,
+          odds: leg.oddsMilli / 1000,
+          line: leg.lineMilli == null ? null : leg.lineMilli / 1000,
+          status: leg.status ?? 'pending',
+          settledAt: toIso(leg.settledAt),
+          ...(legMatch ? { match: matchSummary(legMatch) } : {}),
+        };
+      });
+    return {
+      id: bet.id,
+      type: 'combo',
+      matchId: null,
+      userId: bet.userId,
+      market: 'combo',
+      selection: 'combo',
+      selectionLabel:
+        bet.selectionLabel || comboSelectionLabel(legs.length),
+      odds: bet.oddsMilli / 1000,
+      line: null,
+      stakeGNF: bet.stakeGNF,
+      potentialPayoutGNF: footballPayoutGNF(bet.stakeGNF, bet.oddsMilli),
+      status: bet.status,
+      payoutGNF: bet.payoutGNF,
+      netGNF: bet.netGNF,
+      balanceAfterGNF: bet.balanceAfterGNF,
+      createdAt: toIso(bet.createdAt),
+      settledAt: toIso(bet.settledAt),
+      legs: legPayload,
+    };
+  }
   const payload = {
     id: bet.id,
+    type: 'single',
     matchId: bet.matchId,
     userId: bet.userId,
     market: bet.market,
@@ -479,17 +740,7 @@ function serializeFootballBet(bet, { match = null } = {}) {
     settledAt: toIso(bet.settledAt),
   };
   if (match) {
-    payload.match = {
-      id: match.id,
-      homeTeam: match.homeTeam,
-      awayTeam: match.awayTeam,
-      competition: match.competition ?? null,
-      startsAt: toIso(match.startsAt),
-      status: match.status,
-      score: match.score
-        ? { homeGoals: match.score.homeGoals, awayGoals: match.score.awayGoals }
-        : null,
-    };
+    payload.match = matchSummary(match);
   }
   return payload;
 }
@@ -515,7 +766,15 @@ function normalizeCancelReason(raw) {
  * d'une mise à jour conservent leur valeur précédente ; marchés et cotes sont
  * fusionnés par `resolveMarkets`.
  */
-function resolveMatchFields(input = {}, { previous = null, now = Date.now() } = {}) {
+function resolveMatchFields(
+  input = {},
+  {
+    previous = null,
+    now = Date.now(),
+    allowPastStartsAt = false,
+    allowEmptyMarkets = false,
+  } = {},
+) {
   if (input == null || typeof input !== 'object' || Array.isArray(input)) {
     throw new ApiError('invalid_body', 'Données du match invalides');
   }
@@ -543,9 +802,14 @@ function resolveMatchFields(input = {}, { previous = null, now = Date.now() } = 
     const raw = previous.startsAt;
     startsAt = raw instanceof Date ? new Date(raw.getTime()) : new Date(raw);
   } else {
-    startsAt = normalizeStartsAt(input.startsAt, { now });
+    startsAt = normalizeStartsAt(input.startsAt, {
+      now,
+      allowPast: allowPastStartsAt,
+    });
   }
-  const markets = resolveMarkets(input, isCreate ? null : previous.markets);
+  const markets = resolveMarkets(input, isCreate ? null : previous.markets, {
+    allowEmpty: allowEmptyMarkets,
+  });
   return { homeTeam, awayTeam, competition, startsAt, markets };
 }
 
@@ -558,6 +822,9 @@ function publicConfig() {
     maxGoals: FOOTBALL_MAX_GOALS,
     markets: [...FOOTBALL_MARKETS],
     selections: FOOTBALL_SELECTIONS,
+    comboMinLegs: FOOTBALL_COMBO_MIN_LEGS,
+    comboMaxLegs: FOOTBALL_COMBO_MAX_LEGS,
+    maxComboOdds: FOOTBALL_MAX_COMBO_ODDS_MILLI / 1000,
   };
 }
 
@@ -571,8 +838,14 @@ module.exports = {
   FOOTBALL_MAX_ODDS_MILLI,
   FOOTBALL_MAX_GOALS,
   FOOTBALL_DEFAULT_TOTALS_LINE_MILLI,
+  FOOTBALL_COMBO_MIN_LEGS,
+  FOOTBALL_COMBO_MAX_LEGS,
+  FOOTBALL_MAX_COMBO_ODDS_MILLI,
   normalizeTeamName,
   normalizeCompetition,
+  normalizeSource,
+  normalizeExternalId,
+  normalizeLiveState,
   normalizeStartsAt,
   parseOddsMilli,
   parseTotalsLineMilli,
@@ -581,6 +854,9 @@ module.exports = {
   normalizeCancelReason,
   resolveMatchFields,
   normalizeBetSelection,
+  normalizeComboSelections,
+  comboOddsMilli,
+  comboSelectionLabel,
   normalizeBetAmount,
   validateScore,
   footballOutcome,
