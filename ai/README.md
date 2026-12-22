@@ -1,0 +1,146 @@
+# IA autonome WinnerLife
+
+Service Python séparé qui gère automatiquement les matchs de football réels
+suivis par WinnerLife : création des matchs à venir avec leurs cotes, clôture
+des paris au coup d'envoi, import des matchs déjà en direct, score/minute en
+direct, règlement en fin de match et annulation des matchs reportés ou annulés.
+
+Il fonctionne en tâche de fond (pendant que l'utilisateur dort ou est en
+classe) et s'administre depuis **Gestion WinnerLife** (écran « IA autonome »).
+
+## Principes
+
+- **Source réelle sans clé payante** : API publique ESPN
+  (`https://site.api.espn.com/apis/site/v2/sports/soccer/{ligue}/scoreboard`),
+  avec User-Agent navigateur (obligatoire, 403 sinon). Seules les huit
+  compétitions de l'onglet Compétition sont suivies : `eng.1` (Premier
+  League), `fra.1` (Ligue 1), `ger.1` (Bundesliga), `esp.1` (LaLiga),
+  `ita.1` (Serie A), `uefa.champions`, `uefa.europa`, `uefa.europa.conf`.
+- **Le backend reste l'autorité** : l'IA ne modifie jamais directement les
+  soldes, cotes figées, mises ou gains. Elle appelle les routes
+  `/api/admin/football/matches/*` du backend Node avec
+  `x-admin-actor: IA WinnerLife` (encodé), qui appliquent les règles et
+  inscrivent chaque opération au journal d'audit (`football.match.import`,
+  `football.match.live`, `football.match.close`, `football.match.settle`,
+  `football.match.cancel`).
+- **Cotes** : les cotes américaines ESPN (`moneyLine`, `+110`, `-120`) sont
+  converties en cotes décimales. La double chance est dérivée des trois cotes
+  1X2 (probabilités implicites) avec une marge configurable. Un match n'est
+  créé que si les cotes 1X2 sont complètes, dans les bornes configurées et
+  avec une marge (overround) sous le plafond.
+- **Règlement** : en prolongations ou tirs au but (ESPN `period > 2` ou
+  mention AET/Pens), le score des 90 minutes est reconstitué avec les deux
+  premières `linescores`. Si elles manquent, l'IA ne règle pas et signale
+  « règlement manuel requis ».
+- **Paris fermés** : le backend refuse toute mise sur un match `live`,
+  `closed`, `settled` ou `cancelled`. Un match importé en direct n'a aucun
+  marché actif.
+
+## Cycle automatique
+
+Toutes les `scan_interval_seconds` secondes (180 s par défaut, 30 à 3600) :
+
+1. lecture des scoreboards ESPN de la veille au dernier jour de la fenêtre
+   (`prematch_window_hours`, 72 h par défaut), avec cache (3 min pour le jour
+   courant, 15 min pour les jours futurs) et six requêtes en parallèle ;
+2. récupération des matchs gérés par l'IA dans le backend (`upcoming` +
+   `live`) ;
+3. pour chaque match géré : actualisation des cotes/horaire tant qu'il est
+   ouvert, clôture à `close_before_seconds` du coup d'envoi, poussée du score
+   live, règlement après `settle_delay_seconds` de vérification, annulation
+   des matchs reportés/annulés ;
+4. pour les nouveaux matchs de la source : création des matchs à venir dans la
+   fenêtre (cotes obligatoires si `require_odds`) et import des matchs en
+   direct commencés depuis moins de `live_create_window_minutes` ;
+5. journalisation des actions et des événements (coup d'envoi, but, fin de
+   match, report/annulation) consultables dans l'admin.
+
+Les matchs saisis manuellement (`aiManaged: false`) ne sont jamais touchés.
+
+## Garde-fous
+
+| Réglage | Défaut | Effet |
+| --- | --- | --- |
+| `enabled` | `true` | Interrupteur général du service |
+| `paused` | `false` | Pause immédiate (bouton Pause/Reprendre) |
+| `dry_run` | `false` | Mode simulation : aucune écriture backend, actions « simulées » |
+| `auto_create` | `true` | Création des matchs à venir |
+| `auto_create_live` | `true` | Import des matchs déjà en direct |
+| `auto_close` | `true` | Clôture des paris avant le coup d'envoi |
+| `auto_live` | `true` | Score et minute en direct |
+| `auto_settle` | `true` | Règlement automatique en fin de match |
+| `auto_cancel` | `true` | Annulation des matchs reportés/annulés |
+| `require_odds` | `true` | Aucune création sans cotes 1X2 complètes |
+| `max_matches_per_cycle` | `8` | Plafond de créations par cycle (1 à 30) |
+| `max_managed_matches` | `60` | Plafond de matchs actifs gérés par l'IA (5 à 200) |
+| `prematch_window_hours` | `72` | Fenêtre de création des matchs à venir (6 à 168) |
+| `close_before_seconds` | `120` | Clôture anticipée avant le coup d'envoi (0 à 1800) |
+| `settle_delay_seconds` | `180` | Délai de vérification avant règlement (0 à 3600) |
+| `live_create_window_minutes` | `30` | Délai max après le coup d'envoi pour importer un direct (5 à 120) |
+| `min_odds` / `max_odds` | `1.10` / `30.0` | Bornes des cotes source acceptées |
+| `odds_margin_percent` | `6.0` | Marge appliquée à la double chance dérivée |
+| `max_overround` | `1.35` | Somme max des probabilités implicites 1X2 de la source |
+| `leagues` | les 8 | Compétitions suivies |
+
+Les plafonds de mise, cotes des paris joueur et gains restent appliqués par le
+backend. Toute modification de réglage, pause, reprise, scan manuel et chaque
+écriture de match sont tracés (journal d'audit backend + journal d'actions IA).
+
+## Installation et démarrage (Windows)
+
+Prérequis : Python 3.11+ (testé avec 3.14).
+
+```bat
+cd C:\Users\Oumar Camara\StudioProjects\winnerlife\ai
+copy .env.example .env
+:: éditer .env : AI_SERVICE_TOKEN (secret long) et ADMIN_TOKEN (= ADMIN_TOKEN du backend)
+run-ai.bat
+```
+
+`run-ai.bat` crée `.venv`, installe `requirements.txt` et lance uvicorn sur
+`http://127.0.0.1:8010`. Sous Linux/macOS : `./run-ai.sh`.
+
+Côté backend Node (`winnerlife/backend/.env`), ajouter :
+
+```env
+AI_SERVICE_URL=http://127.0.0.1:8010
+AI_SERVICE_TOKEN=le-meme-secret-que-dans-ai/.env
+```
+
+Sans `AI_SERVICE_URL`, les routes `/api/admin/ai/*` répondent `503
+ai_disabled` et le reste de l'application fonctionne normalement. Quand le
+service IA n'est pas lancé, l'admin affiche « service injoignable ».
+
+Le service n'écoute que sur `127.0.0.1` et exige
+`Authorization: Bearer <AI_SERVICE_TOKEN>` sur toutes les routes sauf
+`/health`.
+
+## Routes du service (relayées par `/api/admin/ai/*`)
+
+| Méthode | Route | Rôle |
+| --- | --- | --- |
+| GET | `/health` | Disponibilité (sans jeton) |
+| GET | `/status` | État, dernier cycle, dernier scan, erreur, backend |
+| GET | `/config` | Réglages et compétitions disponibles |
+| PATCH | `/config` | Mise à jour partielle validée |
+| POST | `/pause` / `/resume` | Pause / reprise immédiate |
+| POST | `/run` | Déclenche un cycle en arrière-plan (`started`, `running`) |
+| GET | `/actions?limit&action&success` | Journal des actions IA |
+| GET | `/events?limit` | Événements détectés (coup d'envoi, but, fin, report) |
+
+## Fichiers
+
+- `app/config.py` : réglages validés et garde-fous par défaut.
+- `app/espn.py` : lecture ESPN, conversion des cotes, états et score 90 min.
+- `app/backend.py` : client des routes admin du backend Node.
+- `app/engine.py` : cycle autonome, réconciliation et journalisation.
+- `app/storage.py` : SQLite local (config, actions, événements, horodatages).
+- `app/main.py` : API FastAPI et authentification par jeton de service.
+- `tests/` : tests unitaires (configuration, parsing ESPN, moteur, API).
+
+## Tests
+
+```bat
+cd C:\Users\Oumar Camara\StudioProjects\winnerlife\ai
+.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+```
