@@ -1,0 +1,155 @@
+# Déploiement Render du backend WinnerLife.
+#
+# Ce fichier est un « Blueprint » Render : dans le tableau de bord, choisir
+# New → Blueprint, connecter le dépôt, puis appliquer. Le service doit avoir
+# pour racine le dossier `backend`.
+#
+# Après le déploiement, vérifier :
+#   curl https://<service>.onrender.com/api/health
+# La réponse doit être un JSON { "success": true, ... }, jamais une page HTML.
+services:
+  - type: web
+    # Conserver ce nom pour garder l'URL déjà utilisée par l'application :
+    # https://winnerlife-guin-e-2.onrender.com
+    name: winnerlife-guin-e-2
+    runtime: node
+    plan: free
+    rootDir: backend
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Fournisseur SMS réel obligatoire en production. Orange est retenu :
+      # renseigner les identifiants ci-dessous dans le tableau de bord Render.
+      # Sans fournisseur, /api/auth/request-code répond 503 : aucun code n'est
+      # exposé dans la réponse.
+      - key: SMS_PROVIDER
+        sync: false
+      - key: SMS_DEV_MODE
+        value: "0"
+      - key: SMS_SENDER_ID
+        sync: false
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM
+        sync: false
+      - key: TWILIO_MESSAGING_SERVICE_SID
+        sync: false
+      - key: ORANGE_SMS_CLIENT_ID
+        sync: false
+      - key: ORANGE_SMS_CLIENT_SECRET
+        sync: false
+      - key: ORANGE_SMS_SENDER
+        sync: false
+      - key: ORANGE_SMS_SENDER_NAME
+        sync: false
+      - key: SMS_HTTP_URL
+        sync: false
+      - key: SMS_HTTP_TOKEN
+        sync: false
+      # Le backend est derrière le proxy Render : l'IP du journal d'audit doit
+      # être celle du client.
+      - key: TRUST_PROXY
+        value: "1"
+      - key: KYC_REQUIRED
+        value: "1"
+      # Connexion par SMS suspendue : l'application utilise l'e-mail. Les
+      # variables SMS restent présentes pour un retour temporaire.
+      - key: SMS_LOGIN_ENABLED
+        value: "0"
+      # --- Connexion par e-mail -------------------------------------------
+      # Fournisseur à choisir : brevo ou resend (API HTTPS, compatible Render).
+      - key: EMAIL_PROVIDER
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_FROM_NAME
+        value: WinnerLife
+      - key: EMAIL_DEV_MODE
+        value: "0"
+      - key: BREVO_API_KEY
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_HTTP_URL
+        sync: false
+      - key: EMAIL_HTTP_TOKEN
+        sync: false
+      # Compte marchand Orange Money utilisé dans le code USSD.
+      # À remplacer par un compte marchand dédié en production.
+      - key: ORANGE_MERCHANT_NUMBER
+        sync: false
+      # --- Firebase Authentication (connexion e-mail + mot de passe) -------
+      # La clé Web Firebase est publique ; la saisir dans le tableau de bord
+      # Render. Vider FIREBASE_PROJECT_ID pour revenir à l'OTP par e-mail.
+      - key: FIREBASE_PROJECT_ID
+        value: winnerlife-app
+      - key: FIREBASE_API_KEY
+        sync: false
+      - key: FIREBASE_AUTH_DOMAIN
+        value: winnerlife-app.firebaseapp.com
+      # À renseigner dans le tableau de bord Render (jamais dans le dépôt).
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      # --- IA autonome (service Python séparé déclaré plus bas) -------------
+      # URL publique du service IA Render. Si le service est renommé, adapter
+      # cette valeur (ou la saisir dans le tableau de bord).
+      - key: AI_SERVICE_URL
+        value: https://winnerlife-ai.onrender.com
+      # Même secret que AI_SERVICE_TOKEN du service IA (à saisir à la main).
+      - key: AI_SERVICE_TOKEN
+        sync: false
+      # --- Application web (PC et iPhone via navigateur) --------------------
+      # Origines autorisées à appeler l'API depuis un navigateur quand le site
+      # est hébergé ailleurs (ex. https://winnerlife.gn,https://www.winnerlife.gn).
+      # Vide = toutes les origines. Inutile si le site est servi par ce backend
+      # depuis backend/public (build-web.bat).
+      - key: CORS_ORIGINS
+        sync: false
+
+  # --- Service IA autonome (Python / FastAPI, dossier `ai`) ------------------
+  #
+  # Le backend Node joint ce service par son URL publique
+  # (AI_SERVICE_URL ci-dessus) avec le jeton AI_SERVICE_TOKEN.
+  # Le service IA rappelle le backend via BACKEND_URL avec ADMIN_TOKEN.
+  #
+  # IMPORTANT : `plan: free` met le service en veille après 15 minutes sans
+  # trafic; le planificateur interne s'arrête alors et le premier appel après
+  # réveil dépasse souvent le délai de 20 s du proxy. Pour que l'IA tourne en
+  # continu (nuit, classe), utiliser une instance toujours active (`starter`)
+  # ou un service de réveil externe. Le disque persistant ci-dessous conserve
+  # les réglages et le journal SQLite entre deux déploiements.
+  - type: web
+    name: winnerlife-ai
+    runtime: python
+    plan: starter
+    rootDir: ai
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: winnerlife-ai-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      # Même valeur que AI_SERVICE_TOKEN du backend (à saisir dans Render).
+      - key: AI_SERVICE_TOKEN
+        sync: false
+      # Même valeur que ADMIN_TOKEN du backend (à saisir dans Render).
+      - key: ADMIN_TOKEN
+        sync: false
+      # URL publique du backend (sans /api : le client ajoute /api/...).
+      - key: BACKEND_URL
+        value: https://winnerlife-guin-e-2.onrender.com
+      # Base SQLite sur le disque persistant monté ci-dessus.
+      - key: AI_DB_PATH
+        value: /var/data/ai.sqlite3
+      # Boucle automatique active (ne pas mettre à 1 en production).
+      - key: AI_DISABLE_SCHEDULER
+        value: "0"

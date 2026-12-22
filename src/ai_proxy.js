@@ -9,9 +9,12 @@
 const { ApiError } = require('./errors');
 
 function normalizeAiBaseUrl(raw) {
-  const value = String(raw ?? '')
+  let value = String(raw ?? '')
     .trim()
     .replace(/\/+$/, '');
+  // Le client ajoute lui-même `/status`, `/config`, etc. : un `/api` final
+  // (copié de l'adresse du backend) produirait des 404 « Route inconnue ».
+  value = value.replace(/\/api(?:\/api)*$/i, '').replace(/\/+$/, '');
   return value || null;
 }
 
@@ -86,6 +89,20 @@ function createAiProxy({
     }
 
     if (!response.ok) {
+      // Signature du 404 du backend Node (`Route inconnue` / `not_found`) :
+      // AI_SERVICE_URL pointe vers le backend lui-même (ou un autre service
+      // Node) au lieu du service IA Python.
+      if (
+        response.status === 404 &&
+        payload?.code === 'not_found' &&
+        payload?.error === 'Route inconnue'
+      ) {
+        throw new ApiError(
+          'ai_misconfigured',
+          'AI_SERVICE_URL pointe vers le backend WinnerLife au lieu du service IA autonome. Indiquez l’URL du service IA Python (sans /api).',
+          503,
+        );
+      }
       const detail = payload?.detail;
       let message = payload?.error;
       let code = payload?.code;
