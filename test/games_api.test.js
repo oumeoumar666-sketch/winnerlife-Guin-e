@@ -94,7 +94,7 @@ test('créer, rejoindre et jouer un coup de part et d’autre', async (t) => {
     assert.equal(state.status, 200);
     const rejected = await call('POST', `/api/games/${gameId}/moves`, {
       token: alice.token,
-      body: { move: { path: [0, 55] } },
+      body: { move: { from: 0, to: 1 } },
     });
     assert.equal(rejected.status, 422);
     assert.equal(rejected.body.code, 'illegal_move');
@@ -110,7 +110,8 @@ test('créer, rejoindre et jouer un coup de part et d’autre', async (t) => {
     assert.equal(played.status, 200, JSON.stringify(played.body));
     assert.equal(played.body.game.sideToMove, 'black');
     assert.equal(played.body.game.moveCount, 1);
-    assert.deepEqual(played.body.game.lastMove.path, move.path);
+    assert.equal(played.body.game.lastMove.from, move.from);
+    assert.equal(played.body.game.lastMove.to, move.to);
   });
 
   await t.test('jouer à la place de l’adversaire est refusé', async () => {
@@ -215,19 +216,64 @@ test('un troisième joueur ne peut pas prendre une place', async () => {
   assert.equal(third.body.code, 'game_full');
 });
 
-test('le chemin du coup est obligatoire', async () => {
+test('le départ et l’arrivée du coup sont obligatoires', async () => {
   const alice = await registerUser('622000108');
   const bob = await registerUser('622000109');
   const created = await call('POST', '/api/games', { token: alice.token, body: {} });
+  assert.equal(created.body.game.gameType, 'chess');
   const gameId = created.body.game.gameId;
   await call('POST', `/api/games/${gameId}/join`, { token: bob.token, body: {} });
 
   const response = await call('POST', `/api/games/${gameId}/moves`, {
     token: alice.token,
-    body: { move: { from: 80, to: 70 } },
+    body: { move: { path: [52, 36] } },
   });
   assert.equal(response.status, 400);
   assert.equal(response.body.code, 'invalid_move_payload');
+});
+
+test('la nulle se propose, se refuse et s’accepte par l’API', async () => {
+  const alice = await registerUser('622000191');
+  const bob = await registerUser('622000192');
+  const created = await call('POST', '/api/games', { token: alice.token, body: {} });
+  const gameId = created.body.game.gameId;
+  await call('POST', `/api/games/${gameId}/join`, { token: bob.token, body: {} });
+
+  const invalid = await call('POST', `/api/games/${gameId}/draw`, {
+    token: alice.token,
+    body: { action: 'peut-être' },
+  });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.code, 'invalid_draw_action');
+
+  const offered = await call('POST', `/api/games/${gameId}/draw`, {
+    token: alice.token,
+    body: { action: 'offer' },
+  });
+  assert.equal(offered.status, 200, JSON.stringify(offered.body));
+  assert.equal(offered.body.game.drawOffer.by, alice.userId);
+
+  const declined = await call('POST', `/api/games/${gameId}/draw`, {
+    token: bob.token,
+    body: { action: 'decline' },
+  });
+  assert.equal(declined.status, 200, JSON.stringify(declined.body));
+  assert.equal(declined.body.game.drawOffer, null);
+  assert.equal(declined.body.game.status, 'playing');
+
+  await call('POST', `/api/games/${gameId}/draw`, {
+    token: alice.token,
+    body: { action: 'offer' },
+  });
+  const accepted = await call('POST', `/api/games/${gameId}/draw`, {
+    token: bob.token,
+    body: { action: 'accept' },
+  });
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+  assert.equal(accepted.body.game.status, 'finished');
+  assert.equal(accepted.body.game.result.status, 'draw');
+  assert.equal(accepted.body.game.result.reason, 'agreement');
+  assert.deepEqual(accepted.body.game.legalMoves, []);
 });
 
 test('le salon liste les parties ouvertes, puis les retire une fois rejointes', async () => {
@@ -269,7 +315,14 @@ test('une partie active survit à un redémarrage du serveur', async () => {
   const { Pool } = db.adapters.createPg();
   const pool = new Pool();
 
-  const first = await buildServer({ pool, seed: false });
+  // exposeCodes : ce test crée deux comptes par SMS, donc il lui faut le
+  // mode test explicite (la connexion réelle par SMS est suspendue).
+  const first = await buildServer({
+    pool,
+    seed: false,
+    exposeCodes: true,
+    smsLoginEnabled: true,
+  });
   const firstBase = await listen(first.server);
   const alice = await registerUserAt(firstBase, '622000112');
   const bob = await registerUserAt(firstBase, '622000113');
@@ -297,7 +350,13 @@ test('une partie active survit à un redémarrage du serveur', async () => {
   first.io.close();
   await new Promise((resolve) => first.server.close(resolve));
 
-  const second = await buildServer({ pool, seed: false, migrateSchema: false });
+  const second = await buildServer({
+    pool,
+    seed: false,
+    migrateSchema: false,
+    exposeCodes: true,
+    smsLoginEnabled: true,
+  });
   const secondBase = await listen(second.server);
 
   const restored = await callAt(secondBase, 'GET', `/api/games/${gameId}`, {

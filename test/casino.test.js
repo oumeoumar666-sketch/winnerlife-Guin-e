@@ -1,7 +1,7 @@
 'use strict';
 
 // Tests du moteur de casino : règles de paiement, tirages injectés et
-// cohérence des cotes. Aucun réseau, aucune base : uniquement les fonctions
+// rendement théorique. Aucun réseau, aucune base : uniquement les fonctions
 // pures de src/casino.js.
 
 const { test } = require('node:test');
@@ -162,64 +162,11 @@ test('machine à sous : rendement théorique proche de 96 %', () => {
   assert.ok(rtp > 0.9 && rtp < 1, `RTP inattendu : ${rtp}`);
 });
 
-test('courses : trois événements de six participants', () => {
-  const events = casino.listRacingEvents();
-  assert.deepEqual(
-    events.map((event) => event.id),
-    ['f1', 'moto', 'jockeys'],
-  );
-  for (const event of events) {
-    assert.equal(event.participants.length, 6);
-    assert.equal(new Set(event.participants.map((p) => p.id)).size, 6);
-    for (const participant of event.participants) {
-      assert.ok(participant.odds > 1);
-      assert.match(participant.color, /^#[0-9A-F]{6}$/i);
-    }
-    const implied = event.participants.reduce((sum, p) => sum + 1 / p.odds, 0);
-    assert.ok(implied > 1 && implied < 1.15, `marge inattendue : ${implied}`);
-  }
-});
-
-test('courses : le gagnant est tiré selon les cotes et paie sa cote', () => {
-  const result = casino.playRace(
-    { eventType: 'f1', participantId: 'f1_1', amountGNF: 1000 },
-    { random: () => 0 },
-  );
-  assert.equal(result.winnerId, 'f1_1');
-  assert.equal(result.won, true);
-  assert.equal(result.payoutGNF, 3600);
-  assert.equal(result.order[0], 'f1_1');
-  assert.equal(result.order.length, 6);
-  assert.equal(new Set(result.order).size, 6);
-
-  const loser = casino.playRace(
-    { eventType: 'f1', participantId: 'f1_6', amountGNF: 1000 },
-    { random: () => 0 },
-  );
-  assert.equal(loser.won, false);
-  assert.equal(loser.payoutGNF, 0);
-});
-
-test('courses : refuse un événement ou un participant inconnu', () => {
-  assert.throws(
-    () => casino.playRace({ eventType: 'vélo', participantId: 'f1_1', amountGNF: 1000 }),
-    (error) => error.code === 'invalid_event',
-  );
-  assert.throws(
-    () => casino.playRace({ eventType: 'f1', participantId: 'f1_99', amountGNF: 1000 }),
-    (error) => error.code === 'invalid_participant',
-  );
-});
-
-test('courses : les probabilités de victoire somment à 1', () => {
-  for (const event of Object.values(casino.RACING_EVENTS)) {
-    const inverses = event.participants.map((participant) => 1 / participant.odds);
-    const inverseTotal = inverses.reduce((sum, value) => sum + value, 0);
-    const probabilities = casino.raceProbabilities(event.participants);
-    const total = probabilities.reduce((sum, value) => sum + value, 0);
-    assert.ok(Math.abs(total - 1) < 1e-9);
-    probabilities.forEach((probability, index) => {
-      assert.ok(Math.abs(probability - inverses[index] / inverseTotal) < 1e-12);
-    });
-  }
+test('la configuration publique ne propose plus de courses', () => {
+  const config = casino.publicConfig();
+  assert.equal(config.minBetGNF, 100);
+  assert.equal(config.maxBetGNF, 500000);
+  assert.equal(config.racing, undefined);
+  assert.equal(casino.RACING_EVENTS, undefined);
+  assert.equal(casino.playRace, undefined);
 });

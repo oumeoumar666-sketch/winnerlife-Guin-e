@@ -1,7 +1,7 @@
 {
   "name": "winnerlife-backend",
   "version": "1.1.0",
-  "description": "Backend WinnerLife : portefeuille GNF, tournois de dames 10×10 et temps réel",
+  "description": "Backend WinnerLife : portefeuille GNF, casino, échecs en ligne et temps réel",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -10,7 +10,9 @@
   "dependencies": {
     "express": "^4.19.2",
     "pg": "^8.12.0",
-    "socket.io": "^4.7.5"
+    "socket.io": "^4.7.5",
+    "socket.io-client": "^4.8.4",
+    "ws": "^8.18.0"
   },
   "devDependencies": {
     "pg-mem": "^3.0.3"

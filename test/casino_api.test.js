@@ -90,18 +90,24 @@ function suite(name, options) {
 
     after(async () => stop(built));
 
-    test('la configuration et les courses sont publiques', async () => {
+    test('la configuration du casino est publique et les courses ont disparu', async () => {
       const config = await call(base, 'GET', '/api/casino/config');
       assert.equal(config.status, 200);
       assert.equal(config.body.success, true);
       assert.equal(config.body.minBetGNF, 100);
       assert.equal(config.body.maxBetGNF, 500000);
-      assert.equal(config.body.racing.length, 3);
+      assert.equal(config.body.racing, undefined);
 
       const events = await call(base, 'GET', '/api/casino/racing/events');
-      assert.equal(events.status, 200);
-      assert.equal(events.body.events.length, 3);
-      assert.equal(events.body.events[0].participants.length, 6);
+      assert.equal(events.status, 404);
+      const bet = await call(base, 'POST', '/api/casino/racing/bet', {
+        body: {
+          eventType: 'f1',
+          participantId: 'f1_1',
+          amountGNF: 1000,
+        },
+      });
+      assert.equal(bet.status, 404);
     });
 
     test('refuse un pari sans authentification', async () => {
@@ -188,36 +194,6 @@ function suite(name, options) {
         token: user.token,
       });
       assert.equal(wallet.body.balanceGNF, spin.body.newBalanceGNF);
-    });
-
-    test('courses : le gagnant fait partie de l’ordre et le gain suit la cote', async () => {
-      const user = await fundedUser(base, '623100003');
-      const events = await call(base, 'GET', '/api/casino/racing/events');
-      const moto = events.body.events.find((event) => event.id === 'moto');
-      assert.ok(moto);
-      const pick = moto.participants[0];
-      const race = await call(base, 'POST', '/api/casino/racing/bet', {
-        token: user.token,
-        headers: { 'idempotency-key': 'race-test-1' },
-        body: {
-          eventType: 'moto',
-          participantId: pick.id,
-          amountGNF: 3000,
-        },
-      });
-      assert.equal(race.status, 200, JSON.stringify(race.body));
-      assert.equal(race.body.game, 'racing');
-      assert.equal(race.body.eventType, 'moto');
-      assert.equal(race.body.order.length, 6);
-      assert.equal(new Set(race.body.order).size, 6);
-      assert.equal(race.body.order[0], race.body.winnerId);
-      const expectedPayout =
-        race.body.winnerId === pick.id ? Math.round(3000 * pick.odds) : 0;
-      assert.equal(race.body.payoutGNF, expectedPayout);
-      assert.equal(
-        race.body.newBalanceGNF,
-        100000 - 3000 + expectedPayout,
-      );
     });
 
     test('refuse les mises invalides, la clé manquante et le solde insuffisant', async () => {

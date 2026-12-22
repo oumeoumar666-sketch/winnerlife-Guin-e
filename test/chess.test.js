@@ -314,6 +314,98 @@ describe('Nulles', () => {
   });
 });
 
+describe('Notation algébrique (SAN)', () => {
+  test('le mat du berger est noté avec le dièse', () => {
+    const game = ChessGame.initial();
+    for (const [from, to] of [
+      ['f2', 'f3'],
+      ['e7', 'e5'],
+      ['g2', 'g4'],
+      ['d8', 'h4'],
+    ]) {
+      assert.equal(move(game, from, to), true);
+    }
+    assert.deepEqual(
+      game.history.map((entry) => entry.san),
+      ['f3', 'e5', 'g4', 'Qh4#'],
+    );
+  });
+
+  test('roque, prise, prise en passant et promotion', () => {
+    const castle = position({ e1: 'K', h1: 'R', e8: 'k' });
+    assert.equal(move(castle, 'e1', 'g1'), true);
+    assert.equal(castle.history.at(-1).san, 'O-O');
+
+    const bigCastle = position({ e1: 'K', a1: 'R', e8: 'k' });
+    assert.equal(move(bigCastle, 'e1', 'c1'), true);
+    assert.equal(bigCastle.history.at(-1).san, 'O-O-O');
+
+    const capture = ChessGame.initial();
+    assert.equal(move(capture, 'e2', 'e4'), true);
+    assert.equal(move(capture, 'd7', 'd5'), true);
+    assert.equal(move(capture, 'e4', 'd5'), true);
+    assert.deepEqual(
+      capture.history.map((entry) => entry.san),
+      ['e4', 'd5', 'exd5'],
+    );
+
+    const enPassant = position({
+      e1: 'K',
+      e8: 'k',
+      e5: 'P',
+      d7: 'p',
+    }, SIDE_BLACK);
+    assert.equal(move(enPassant, 'd7', 'd5'), true);
+    assert.equal(move(enPassant, 'e5', 'd6'), true);
+    assert.deepEqual(
+      enPassant.history.map((entry) => entry.san),
+      ['d5', 'exd6'],
+    );
+
+    const promotion = position({ e1: 'K', a8: 'k', e7: 'P' });
+    assert.equal(move(promotion, 'e7', 'e8'), true);
+    assert.equal(promotion.history.at(-1).san, 'e8=Q+');
+  });
+
+  test('les pièces ambiguës sont départagées par colonne puis rangée', () => {
+    const knights = position({ e1: 'K', e8: 'k', b1: 'N', f3: 'N' });
+    assert.equal(move(knights, 'b1', 'd2'), true);
+    assert.equal(knights.history.at(-1).san, 'Nbd2');
+
+    const rooks = position({ e1: 'K', e8: 'k', a1: 'R', a3: 'R' });
+    assert.equal(move(rooks, 'a1', 'a2'), true);
+    assert.equal(rooks.history.at(-1).san, 'R1a2');
+  });
+
+  test('une capture de pièce est notée avec x et le SAN survit à la sérialisation', () => {
+    const game = ChessGame.initial();
+    assert.equal(move(game, 'e2', 'e4'), true);
+    assert.equal(move(game, 'd7', 'd5'), true);
+    assert.equal(move(game, 'e4', 'd5'), true);
+    const clone = ChessGame.fromJSON(game.toJSON());
+    assert.deepEqual(clone.history, game.history);
+    assert.equal(clone.history.at(-1).san, 'exd5');
+  });
+});
+
+describe('Nulle par accord', () => {
+  test('agreeDraw termine la partie sans vainqueur', () => {
+    const game = ChessGame.initial();
+    game.agreeDraw();
+    assert.equal(game.outcome.status, STATUS.DRAW);
+    assert.equal(game.outcome.reason, REASON.AGREEMENT);
+    assert.equal(game.outcome.winner, null);
+    assert.equal(game.play({ from: 12, to: 28 }), false);
+  });
+
+  test('agreeDraw ne réécrit pas une partie déjà terminée', () => {
+    const game = ChessGame.initial();
+    game.loseBy(SIDE_WHITE, REASON.RESIGNATION);
+    game.agreeDraw();
+    assert.equal(game.outcome.status, STATUS.BLACK_WINS);
+  });
+});
+
 describe('Sérialisation et abandon', () => {
   test('toJSON puis fromJSON redonne une partie identique', () => {
     const game = ChessGame.initial();

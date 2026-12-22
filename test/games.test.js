@@ -7,7 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { GameManager, GameError, SESSION_STATUS } = require('../src/games');
-const { STATUS, REASON, SIDE_WHITE, SIDE_BLACK } = require('../src/draughts');
+const { STATUS, REASON, SIDE_WHITE, SIDE_BLACK } = require('../src/chess');
 
 /** Horloge contrôlée : les tests ne dépendent pas du temps réel. */
 function withClock(start = 1_000_000) {
@@ -103,7 +103,8 @@ test('Validation des coups', async (t) => {
     const next = clock.manager.playMove(state.gameId, 'alice', move);
     assert.equal(next.sideToMove, SIDE_BLACK);
     assert.equal(next.moveCount, 1);
-    assert.deepEqual(next.lastMove.path, move.path);
+    assert.equal(next.lastMove.from, move.from);
+    assert.equal(next.lastMove.to, move.to);
     clock.dispose();
   });
 
@@ -111,7 +112,7 @@ test('Validation des coups', async (t) => {
     const clock = withClock();
     const state = startedGame(clock);
     assert.throws(
-      () => clock.manager.playMove(state.gameId, 'bob', { path: [80, 70] }),
+      () => clock.manager.playMove(state.gameId, 'bob', { from: 0, to: 1 }),
       (error) => error.code === 'not_your_turn' && error.httpStatus === 409,
     );
     clock.dispose();
@@ -121,7 +122,7 @@ test('Validation des coups', async (t) => {
     const clock = withClock();
     const state = startedGame(clock);
     assert.throws(
-      () => clock.manager.playMove(state.gameId, 'alice', { path: [1, 55] }),
+      () => clock.manager.playMove(state.gameId, 'alice', { from: 0, to: 1 }),
       (error) => error.code === 'illegal_move' && error.httpStatus === 422,
     );
     const after = clock.manager.getGame(state.gameId);
@@ -133,6 +134,7 @@ test('Validation des coups', async (t) => {
   await t.test('un spectateur ne peut pas jouer', () => {
     const clock = withClock();
     const state = startedGame(clock);
+    assert.equal(state.gameType, 'chess');
     assert.throws(
       () => clock.manager.playMove(state.gameId, 'mallory', state.legalMoves[0]),
       (error) => error.code === 'not_seated' && error.httpStatus === 403,
@@ -144,7 +146,7 @@ test('Validation des coups', async (t) => {
     const clock = withClock();
     const state = clock.manager.createGame({ whiteUserId: 'alice' });
     assert.throws(
-      () => clock.manager.playMove(state.gameId, 'alice', { path: [80, 70] }),
+      () => clock.manager.playMove(state.gameId, 'alice', { from: 0, to: 1 }),
       (error) => error.code === 'game_waiting',
     );
     clock.dispose();
@@ -184,7 +186,7 @@ test('Horloge serveur', async (t) => {
     clock.advance(2_000);
     clock.manager.playMove(state.gameId, 'alice', state.legalMoves[0]);
     assert.throws(
-      () => clock.manager.playMove(state.gameId, 'bob', { path: [1, 12] }),
+      () => clock.manager.playMove(state.gameId, 'bob', { from: 0, to: 1 }),
       (error) => error.code === 'game_finished',
     );
     clock.dispose();
@@ -218,6 +220,141 @@ test('Fin de partie', async (t) => {
     assert.throws(
       () => clock.manager.resign(state.gameId, 'mallory'),
       (error) => error.code === 'not_seated',
+    );
+    clock.dispose();
+  });
+});
+
+test('Nulle par accord et liste des coups', async (t) => {
+  await t.test('proposer, refuser puis accepter la nulle', () => {
+    const clock = withClock();
+    const state = startedGame(clock);
+    const offered = clock.manager.offerDraw(state.gameId, 'alice');
+    assert.equal(offered.drawOffer.by, 'alice');
+    assert.equal(offered.drawOffer.side, SIDE_WHITE);
+
+    // Reproposter sa propre offre ne crée pas de doublon.
+    assert.equal(
+      clock.manager.offerDraw(state.gameId, 'alice').drawOffer.by,
+      'alice',
+    );
+
+    // L'adversaire ne propose pas par-dessus : il répond.
+    assert.throws(
+      () => clock.manager.offerDraw(state.gameId, 'bob'),
+      (error) => error.code === 'draw_offer_pending' && error.httpStatus === 409,
+    );
+    assert.throws(
+      () => clock.manager.respondDraw(state.gameId, 'alice', true),
+      (error) => error.code === 'own_draw_offer' && error.httpStatus === 409,
+    );
+
+    const declined = clock.manager.respondDraw(state.gameId, 'bob', false);
+    assert.equal(declined.drawOffer, null);
+    assert.equal(declined.status, SESSION_STATUS.PLAYING);
+    assert.throws(
+      () => clock.manager.respondDraw(state.gameId, 'bob', true),
+      (error) => error.code === 'no_draw_offer',
+    );
+
+    clock.manager.offerDraw(state.gameId, 'bob');
+    const accepted = clock.manager.respondDraw(state.gameId, 'alice', true);
+    assert.equal(accepted.status, SESSION_STATUS.FINISHED);
+    assert.equal(accepted.result.status, STATUS.DRAW);
+    assert.equal(accepted.result.reason, REASON.AGREEMENT);
+    assert.equal(accepted.result.winner, null);
+    assert.equal(accepted.drawOffer, null);
+    assert.deepEqual(accepted.legalMoves, []);
+    clock.dispose();
+  });
+
+  await t.test('jouer un coup quand l’adversaire a proposé la nulle vaut refus', () => {
+    const clock = withClock();
+    const state = startedGame(clock);
+    clock.manager.offerDraw(state.gameId, 'alice');
+    // Alice joue : sa proposition tient toujours pour Bob.
+    const moved = clock.manager.playMove(
+      state.gameId,
+      'alice',
+      state.legalMoves[0],
+    );
+    assert.equal(moved.drawOffer.by, 'alice');
+    // Bob joue sans répondre : la proposition est implicitement refusée.
+    const reply = clock.manager.playMove(state.gameId, 'bob', moved.legalMoves[0]);
+    assert.equal(reply.drawOffer, null);
+    clock.dispose();
+  });
+
+  await t.test('un spectateur ne peut pas proposer la nulle', () => {
+    const clock = withClock();
+    const state = startedGame(clock);
+    assert.throws(
+      () => clock.manager.offerDraw(state.gameId, 'mallory'),
+      (error) => error.code === 'not_seated',
+    );
+    clock.dispose();
+  });
+
+  await t.test('la vue publique expose les coups joués en SAN', () => {
+    const clock = withClock();
+    const state = startedGame(clock);
+    assert.deepEqual(state.moves, []);
+    assert.equal(state.drawOffer, null);
+    const after = clock.manager.playMove(
+      state.gameId,
+      'alice',
+      state.legalMoves[0],
+    );
+    assert.equal(after.moves.length, 1);
+    assert.equal(typeof after.moves[0].san, 'string');
+    assert.ok(after.moves[0].san.length > 0);
+    clock.dispose();
+  });
+
+  await t.test('une proposition de nulle survit au redémarrage', async () => {
+    const saved = [];
+    const clock = withClock();
+    const manager = new GameManager({
+      now: () => clock.at(),
+      persist: (state) => saved.push(state),
+    });
+    const state = manager.createGame({ whiteUserId: 'alice', blackUserId: 'bob' });
+    manager.offerDraw(state.gameId, 'alice');
+    await new Promise((resolve) => setImmediate(resolve));
+    manager.dispose();
+
+    const reborn = new GameManager({ now: () => clock.at() });
+    const restored = reborn.restore(saved.at(-1));
+    assert.equal(restored.drawOffer.by, 'alice');
+    assert.equal(restored.drawOffer.side, SIDE_WHITE);
+    reborn.dispose();
+  });
+});
+
+test('Revanche', async (t) => {
+  await t.test('deux demandes convergent vers la même partie', () => {
+    const clock = withClock();
+    const events = [];
+    clock.manager.subscribe((event) => events.push(event));
+    const state = startedGame(clock, { perMoveMs: 120_000 });
+    clock.manager.resign(state.gameId, 'alice');
+
+    const first = clock.manager.rematch(state.gameId, 'bob');
+    const second = clock.manager.rematch(state.gameId, 'alice');
+    assert.equal(first.gameId, second.gameId);
+    assert.equal(second.players.white, 'bob');
+    assert.equal(second.players.black, 'alice');
+    assert.equal(second.perMoveMs, 120_000);
+    assert.equal(first.status, SESSION_STATUS.PLAYING);
+
+    const rematchEvents = events.filter((event) => event.type === 'rematch');
+    assert.equal(
+      rematchEvents.length,
+      2,
+      'chaque demande rediffuse le code de la revanche',
+    );
+    assert.ok(
+      rematchEvents.every((event) => event.rematchGameId === first.gameId),
     );
     clock.dispose();
   });
@@ -283,7 +420,7 @@ test('Événements et persistance', async (t) => {
     assert.equal(archive.gameId, state.gameId);
     assert.equal(archive.result.winner, SIDE_WHITE);
     assert.equal(archive.history.length, 1);
-    assert.equal(archive.engine.cells.length, 100);
+    assert.equal(archive.engine.cells.length, 64);
     manager.dispose();
   });
 });
@@ -292,7 +429,7 @@ test('Vues', async (t) => {
   await t.test('la vue publique ne fuit pas les coups d’avance', () => {
     const clock = withClock();
     const state = startedGame(clock);
-    assert.equal(state.cells.length, 100);
+    assert.equal(state.cells.length, 64);
     assert.ok(state.legalMoves.length > 0);
     assert.equal(state.history, undefined);
     assert.equal(state.engine, undefined);

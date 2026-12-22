@@ -84,7 +84,7 @@ async function createTournament(base, overrides = {}) {
     admin: ADMIN,
     body: {
       name: 'Tournoi de test',
-      game: 'draughts10',
+      game: 'chess',
       format: 'swiss',
       entryFeeGnf: 5000,
       maxPlayers: 8,

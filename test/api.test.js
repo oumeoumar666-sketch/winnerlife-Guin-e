@@ -465,8 +465,9 @@ function suite(name, options) {
     test('les tournois exposent les frais et la capacité de 32 joueurs', async () => {
       const res = await call(base, 'GET', '/api/tournaments');
       assert.equal(res.status, 200);
-      const tournament = res.body.tournaments.find((t) => t.id === 'dames_tournoi_1');
-      assert.ok(tournament, 'le tournoi de dames doit exister');
+      const tournament = res.body.tournaments.find((t) => t.id === 'chess_tournoi_1');
+      assert.ok(tournament, 'le tournoi d’échecs doit exister');
+      assert.equal(tournament.game, 'chess');
       assert.equal(tournament.entryFeeGNF, 10000);
       assert.equal(tournament.maxPlayers, 32);
       assert.equal(tournament.players, 0);
@@ -474,7 +475,7 @@ function suite(name, options) {
 
     test('inscription au tournoi : débit des frais et compteur de joueurs', async () => {
       const user = await fundedUser(base, '622100009', 50000);
-      const join = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const join = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         body: {},
       });
@@ -485,13 +486,13 @@ function suite(name, options) {
 
     test('une double inscription est refusée', async () => {
       const user = await fundedUser(base, '622100010', 50000);
-      const first = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const first = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         body: {},
       });
       assert.equal(first.status, 200, JSON.stringify(first.body));
 
-      const second = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const second = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         body: {},
       });
@@ -502,12 +503,12 @@ function suite(name, options) {
     test('rejouer l\'inscription avec la même clé ne débite pas deux fois', async () => {
       const user = await fundedUser(base, '622100011', 50000);
       const key = 'inscription-unique-1';
-      const first = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const first = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         headers: { 'idempotency-key': key },
         body: {},
       });
-      const second = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const second = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         headers: { 'idempotency-key': key },
         body: {},
@@ -520,7 +521,7 @@ function suite(name, options) {
 
     test('inscription refusée sans solde suffisant', async () => {
       const user = await registerUser(base, '622100012');
-      const res = await call(base, 'POST', '/api/tournaments/dames_tournoi_1/join', {
+      const res = await call(base, 'POST', '/api/tournaments/chess_tournoi_1/join', {
         token: user.token,
         body: {},
       });
@@ -549,6 +550,7 @@ function suite(name, options) {
         body: {},
       });
       assert.equal(created.status, 201, JSON.stringify(created.body));
+      assert.equal(created.body.game.gameType, 'chess');
       const gameId = created.body.game.gameId;
 
       const joined = await call(base, 'POST', `/api/games/${gameId}/join`, {
@@ -614,14 +616,11 @@ function suite(name, options) {
         'la partie d’échecs doit apparaître dans le salon des échecs',
       );
 
-      const draughtsLobby = await call(base, 'GET', '/api/games/open?gameType=draughts10', {
+      const removedLobby = await call(base, 'GET', '/api/games/open?gameType=draughts10', {
         token: bob.token,
       });
-      assert.equal(draughtsLobby.status, 200);
-      assert.ok(
-        !draughtsLobby.body.games.some((entry) => entry.gameId === game.gameId),
-        'la partie d’échecs ne doit pas apparaître dans le salon des dames',
-      );
+      assert.equal(removedLobby.status, 400);
+      assert.equal(removedLobby.body.code, 'unknown_game_type');
 
       const unknownLobby = await call(base, 'GET', '/api/games/open?gameType=go', {
         token: bob.token,
@@ -657,7 +656,7 @@ function suite(name, options) {
 
       const missingSquare = await call(base, 'POST', `/api/games/${game.gameId}/moves`, {
         token: bob.token,
-        body: { move: { path: [12, 20, 28] } },
+        body: { move: { from: 12 } },
       });
       assert.equal(missingSquare.status, 400);
       assert.equal(missingSquare.body.code, 'invalid_move_payload');

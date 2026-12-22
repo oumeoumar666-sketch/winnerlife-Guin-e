@@ -185,7 +185,8 @@ test('Partie en temps réel', async (t) => {
     const moves = io.broadcasts.filter((b) => b.event === 'move_played');
     assert.equal(moves.length, 1);
     assert.equal(moves[0].payload.side, 'white');
-    assert.deepEqual(moves[0].payload.move.path, move.path);
+    assert.equal(moves[0].payload.move.from, move.from);
+    assert.equal(moves[0].payload.move.to, move.to);
 
     realtime.dispose();
     games.dispose();
@@ -198,7 +199,7 @@ test('Partie en temps réel', async (t) => {
 
     const rejected = await alice.call('game_move', {
       gameId: created.game.gameId,
-      move: { path: [1, 99] },
+      move: { from: 0, to: 1 },
     });
     assert.equal(rejected.success, false);
     assert.equal(rejected.code, 'illegal_move');
@@ -240,6 +241,69 @@ test('Partie en temps réel', async (t) => {
     });
     assert.equal(played.success, true);
     assert.equal(played.game.moveCount, 1);
+
+    realtime.dispose();
+    games.dispose();
+  });
+
+  await t.test('la nulle passe par le serveur et se diffuse', async () => {
+    const { io, games, realtime } = setup();
+    const alice = await io.connect('tok-alice');
+    const bob = await io.connect('tok-bob');
+    const created = await alice.call('game_create', { opponentId: 'user_bob' });
+    const gameId = created.game.gameId;
+
+    const offered = await alice.call('game_draw', { gameId, action: 'offer' });
+    assert.equal(offered.success, true);
+    assert.equal(offered.game.drawOffer.by, 'user_alice');
+    assert.ok(
+      io.broadcasts.some(
+        (b) => b.event === 'game_state' && b.payload.drawOffer?.by === 'user_alice',
+      ),
+    );
+    assert.ok(io.broadcasts.some((b) => b.event === 'draw_offer'));
+
+    // Le proposeur ne peut pas accepter sa propre offre.
+    const own = await alice.call('game_draw', { gameId, action: 'accept' });
+    assert.equal(own.success, false);
+    assert.equal(own.code, 'own_draw_offer');
+
+    const accepted = await bob.call('game_draw', { gameId, action: 'accept' });
+    assert.equal(accepted.success, true);
+    assert.equal(accepted.game.status, 'finished');
+    assert.equal(accepted.game.result.reason, 'agreement');
+    assert.ok(
+      io.broadcasts.some(
+        (b) => b.event === 'game_over' && b.payload.result.reason === 'agreement',
+      ),
+    );
+
+    realtime.dispose();
+    games.dispose();
+  });
+
+  await t.test('la revanche bascule les joueurs dans une nouvelle partie', async () => {
+    const { io, games, realtime } = setup();
+    const alice = await io.connect('tok-alice');
+    const bob = await io.connect('tok-bob');
+    const created = await alice.call('game_create', { opponentId: 'user_bob' });
+    const gameId = created.game.gameId;
+    await alice.call('game_resign', { gameId });
+
+    const rematch = await bob.call('game_rematch', { gameId });
+    assert.equal(rematch.success, true);
+    assert.notEqual(rematch.game.gameId, gameId);
+    assert.equal(rematch.game.players.white, 'user_bob');
+    assert.equal(rematch.game.players.black, 'user_alice');
+    assert.equal(rematch.game.status, 'playing');
+    assert.ok(
+      io.broadcasts.some(
+        (b) =>
+          b.event === 'rematch_created' &&
+          b.payload.rematchGameId === rematch.game.gameId,
+      ),
+    );
+    assert.ok(bob.rooms.has(roomOf(rematch.game.gameId)));
 
     realtime.dispose();
     games.dispose();
