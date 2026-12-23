@@ -6,9 +6,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 
-# Les huit compétitions suivies par l'application joueur. Les identifiants
-# sont ceux des tableaux de bord publics ESPN ; les libellés sont ceux
-# affichés dans WinnerLife.
+# Compétitions suivies par l'application : huit compétitions de football et
+# deux ligues nord-américaines (NBA, NFL), toutes servies par l'API publique
+# ESPN. Les identifiants sont ceux des tableaux de bord publics ESPN ; les
+# libellés sont ceux affichés dans WinnerLife.
 ALLOWED_LEAGUES: dict[str, str] = {
     "eng.1": "Premier League",
     "fra.1": "Ligue 1",
@@ -18,6 +19,8 @@ ALLOWED_LEAGUES: dict[str, str] = {
     "uefa.champions": "Ligue des champions",
     "uefa.europa": "Ligue Europa",
     "uefa.europa.conf": "Ligue Conférence",
+    "nba": "NBA",
+    "nfl": "NFL",
 }
 
 
@@ -93,7 +96,7 @@ class AiConfig:
     require_odds: bool = True
 
     scan_interval_seconds: int = 180
-    prematch_window_hours: int = 72
+    prematch_window_hours: int = 168
     max_matches_per_cycle: int = 8
     max_managed_matches: int = 60
     close_before_seconds: int = 120

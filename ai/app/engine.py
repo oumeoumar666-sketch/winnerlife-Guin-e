@@ -302,37 +302,88 @@ class AiEngine:
     def _pre_import_payload(
         self, match: SourceMatch, config: AiConfig
     ) -> dict[str, Any] | None:
-        """Charge d'import d'un match à venir, ou None si cotes incomplètes."""
+        """Charge d'import d'un match à venir, ou None si cotes incomplètes.
+
+        Football : 1X2 exigé, double chance, remis à zéro (dérivé du 1X2),
+        handicap et total de buts activés lorsque complets. Basket / football
+        américain : résultat à deux issues exigé, puis handicap (spread) et
+        total de points lorsqu'ils sont disponibles.
+        """
         odds = match.odds
-        if not odds.complete_match_result():
+        sport = match.sport or "football"
+        two_way = sport != "football"
+        if not odds.complete_match_result(two_way=two_way):
             return None
-        values = (odds.home, odds.draw, odds.away)
+        if two_way:
+            required = (odds.home, odds.away)
+        else:
+            required = (odds.home, odds.draw, odds.away)
         if any(
             value is None or value < config.min_odds or value > config.max_odds
-            for value in values
+            for value in required
         ):
             return None
-        double_complete = None not in (
-            odds.home_or_draw,
-            odds.home_or_away,
-            odds.draw_or_away,
+
+        def within_bounds(*values: float | None) -> bool:
+            return all(
+                value is not None
+                and config.min_odds <= value <= config.max_odds
+                for value in values
+            )
+
+        double_complete = (
+            not two_way
+            and None
+            not in (
+                odds.home_or_draw,
+                odds.home_or_away,
+                odds.draw_or_away,
+            )
+            and within_bounds(
+                odds.home_or_draw, odds.home_or_away, odds.draw_or_away
+            )
+        )
+        draw_no_bet_complete = (
+            not two_way
+            and odds.complete_draw_no_bet()
+            and within_bounds(odds.draw_no_bet_home, odds.draw_no_bet_away)
+        )
+        handicap_complete = odds.complete_handicap() and within_bounds(
+            odds.handicap_home, odds.handicap_away
         )
         totals_complete = (
             odds.over is not None
             and odds.under is not None
             and odds.totals_line is not None
+            and within_bounds(odds.over, odds.under)
         )
+
         payload_odds: dict[str, Any] = {
             "home": _round_odds(odds.home),
-            "draw": _round_odds(odds.draw),
             "away": _round_odds(odds.away),
         }
+        if not two_way:
+            payload_odds["draw"] = _round_odds(odds.draw)
         if double_complete:
             payload_odds.update(
                 {
                     "homeOrDraw": _round_odds(odds.home_or_draw),
                     "homeOrAway": _round_odds(odds.home_or_away),
                     "drawOrAway": _round_odds(odds.draw_or_away),
+                }
+            )
+        if draw_no_bet_complete:
+            payload_odds.update(
+                {
+                    "drawNoBetHome": _round_odds(odds.draw_no_bet_home),
+                    "drawNoBetAway": _round_odds(odds.draw_no_bet_away),
+                }
+            )
+        if handicap_complete:
+            payload_odds.update(
+                {
+                    "handicapHome": _round_odds(odds.handicap_home),
+                    "handicapAway": _round_odds(odds.handicap_away),
                 }
             )
         if totals_complete:
@@ -343,6 +394,7 @@ class AiEngine:
             "source": SOURCE_NAME,
             "externalId": match.external_id,
             "aiManaged": True,
+            "sport": sport,
             "homeTeam": match.home_team,
             "awayTeam": match.away_team,
             "competition": match.league_label,
@@ -351,11 +403,15 @@ class AiEngine:
                 "matchResult": True,
                 "doubleChance": bool(double_complete),
                 "totals": bool(totals_complete),
+                "handicap": bool(handicap_complete),
+                "drawNoBet": bool(draw_no_bet_complete),
             },
             "odds": payload_odds,
         }
         if totals_complete:
             payload["totalsLine"] = odds.totals_line
+        if handicap_complete:
+            payload["handicapLine"] = odds.handicap_line
         return payload
 
     def _live_import_payload(self, match: SourceMatch) -> dict[str, Any] | None:
@@ -366,6 +422,7 @@ class AiEngine:
             "source": SOURCE_NAME,
             "externalId": match.external_id,
             "aiManaged": True,
+            "sport": match.sport or "football",
             "homeTeam": match.home_team,
             "awayTeam": match.away_team,
             "competition": match.league_label,
@@ -374,6 +431,8 @@ class AiEngine:
                 "matchResult": False,
                 "doubleChance": False,
                 "totals": False,
+                "handicap": False,
+                "drawNoBet": False,
             },
             "live": {
                 "homeGoals": score[0],
@@ -387,6 +446,10 @@ class AiEngine:
     def _needs_refresh(
         self, existing: dict[str, Any], payload: dict[str, Any]
     ) -> bool:
+        if (existing.get("sport") or "football") != (
+            payload.get("sport") or "football"
+        ):
+            return True
         if existing.get("homeTeam") != payload.get("homeTeam"):
             return True
         if existing.get("awayTeam") != payload.get("awayTeam"):
@@ -399,25 +462,48 @@ class AiEngine:
             return True
         markets = existing.get("markets") or {}
         wanted = payload.get("markets") or {}
-        for key in ("matchResult", "doubleChance", "totals"):
+        for key in (
+            "matchResult",
+            "doubleChance",
+            "totals",
+            "handicap",
+            "drawNoBet",
+        ):
             if bool((markets.get(key) or {}).get("enabled")) != bool(wanted.get(key)):
                 return True
         new_odds = payload.get("odds") or {}
-        for market_key, odds_key in (
-            ("matchResult", "home"),
-            ("matchResult", "draw"),
-            ("matchResult", "away"),
-            ("doubleChance", "homeOrDraw"),
-            ("doubleChance", "homeOrAway"),
-            ("doubleChance", "drawOrAway"),
-            ("totals", "over"),
-            ("totals", "under"),
+        for market_key, market_odds_key, payload_key in (
+            ("matchResult", "home", "home"),
+            ("matchResult", "draw", "draw"),
+            ("matchResult", "away", "away"),
+            ("doubleChance", "homeOrDraw", "homeOrDraw"),
+            ("doubleChance", "homeOrAway", "homeOrAway"),
+            ("doubleChance", "drawOrAway", "drawOrAway"),
+            ("totals", "over", "over"),
+            ("totals", "under", "under"),
+            ("handicap", "home", "handicapHome"),
+            ("handicap", "away", "handicapAway"),
+            ("drawNoBet", "home", "drawNoBetHome"),
+            ("drawNoBet", "away", "drawNoBetAway"),
         ):
-            current = ((markets.get(market_key) or {}).get("odds") or {}).get(odds_key)
-            target = new_odds.get(odds_key)
+            current = ((markets.get(market_key) or {}).get("odds") or {}).get(
+                market_odds_key
+            )
+            target = new_odds.get(payload_key)
             if target is None:
                 continue
             if current is None or abs(float(current) - float(target)) > 0.011:
+                return True
+        line_checks = (
+            ("totals", "totalsLine"),
+            ("handicap", "handicapLine"),
+        )
+        for market_key, payload_key in line_checks:
+            target_line = payload.get(payload_key)
+            if target_line is None:
+                continue
+            current_line = (markets.get(market_key) or {}).get("line")
+            if current_line is None or abs(float(current_line) - float(target_line)) > 0.001:
                 return True
         return False
 
@@ -810,7 +896,13 @@ class AiEngine:
                 },
             )
         try:
-            await self.backend.set_live(str(match.get("id")), **live_payload)
+            await self.backend.set_live(
+                str(match.get("id")),
+                home_goals=score[0],
+                away_goals=score[1],
+                minute=source_match.minute,
+                period=period,
+            )
         except BackendError as error:
             summary["errors"] += 1
             self._action(

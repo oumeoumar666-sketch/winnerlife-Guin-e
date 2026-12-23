@@ -57,6 +57,7 @@ def make_match(
     regulation_score=None,
     uncertain=False,
     detail="",
+    sport="football",
 ):
     if odds is None and state == STATE_PRE:
         odds = default_odds()
@@ -76,6 +77,7 @@ def make_match(
         away_team=away,
         starts_at=starts_at,
         state=state,
+        sport=sport,
         detail=detail,
         minute=minute,
         period=period,
@@ -115,6 +117,8 @@ class FakeBackend:
             "matchResult": bool(flags.get("matchResult", True)),
             "doubleChance": bool(flags.get("doubleChance", True)),
             "totals": bool(flags.get("totals", True)),
+            "handicap": bool(flags.get("handicap", False)),
+            "drawNoBet": bool(flags.get("drawNoBet", False)),
         }
         return {
             "matchResult": {
@@ -147,6 +151,25 @@ class FakeBackend:
                 if enabled["totals"]
                 else None,
             },
+            "handicap": {
+                "enabled": enabled["handicap"],
+                "line": payload.get("handicapLine") if enabled["handicap"] else None,
+                "odds": {
+                    "home": odds.get("handicapHome"),
+                    "away": odds.get("handicapAway"),
+                }
+                if enabled["handicap"]
+                else None,
+            },
+            "drawNoBet": {
+                "enabled": enabled["drawNoBet"],
+                "odds": {
+                    "home": odds.get("drawNoBetHome"),
+                    "away": odds.get("drawNoBetAway"),
+                }
+                if enabled["drawNoBet"]
+                else None,
+            },
         }
 
     def find_by_ext(self, external_id):
@@ -169,6 +192,7 @@ class FakeBackend:
         away="Chelsea",
         competition="Premier League",
         external=True,
+        sport="football",
     ):
         self._sequence += 1
         odds = default_odds() if odds is None and live is None else odds
@@ -194,6 +218,7 @@ class FakeBackend:
         }
         match = {
             "id": f"match-{self._sequence}",
+            "sport": sport,
             "homeTeam": home,
             "awayTeam": away,
             "competition": competition,
@@ -235,6 +260,7 @@ class FakeBackend:
         if created or existing["status"] == "open":
             existing.update(
                 {
+                    "sport": payload.get("sport") or "football",
                     "homeTeam": payload["homeTeam"],
                     "awayTeam": payload["awayTeam"],
                     "competition": payload["competition"],
@@ -253,18 +279,27 @@ class FakeBackend:
             existing["status"] = "open"
         return {"success": True, "match": copy.deepcopy(existing), "created": created}
 
-    async def set_live(self, match_id, **payload):
+    async def set_live(
+        self,
+        match_id,
+        *,
+        home_goals,
+        away_goals,
+        minute=None,
+        period=None,
+    ):
+        payload = {
+            "homeGoals": home_goals,
+            "awayGoals": away_goals,
+            "minute": minute,
+            "period": period,
+        }
         self.calls.append(("live", match_id, payload))
         match = self.matches[match_id]
         if match["status"] in ("settled", "cancelled"):
             raise BackendError("État incompatible", code="invalid_state", status=409)
         match["status"] = "live"
-        match["live"] = {
-            "homeGoals": payload["homeGoals"],
-            "awayGoals": payload["awayGoals"],
-            "minute": payload.get("minute"),
-            "period": payload.get("period"),
-        }
+        match["live"] = dict(payload)
         return {"success": True, "match": copy.deepcopy(match)}
 
     async def close_match(self, match_id):
@@ -343,6 +378,77 @@ class CreationTests(EngineTestCase):
         self.assertEqual(actions[0]["action"], "create")
         self.assertEqual(actions[0]["status"], "ok")
 
+    async def test_draftkings_scoreboard_is_created_with_all_markets(self):
+        from app.espn import parse_scoreboard
+
+        starts_at = BASE + timedelta(hours=24)
+        scoreboard = {
+            "events": [
+                {
+                    "id": "401878737",
+                    "date": starts_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "competitions": [
+                        {
+                            "status": {
+                                "displayClock": "0'",
+                                "period": 0,
+                                "type": {
+                                    "state": "pre",
+                                    "completed": False,
+                                    "detail": "Scheduled",
+                                    "shortDetail": "Scheduled",
+                                },
+                            },
+                            "competitors": [
+                                {
+                                    "homeAway": "home",
+                                    "team": {"displayName": "Aston Villa"},
+                                },
+                                {
+                                    "homeAway": "away",
+                                    "team": {"displayName": "Leeds United"},
+                                },
+                            ],
+                            "odds": [
+                                {
+                                    "overUnder": 2.5,
+                                    "provider": {"name": "DraftKings"},
+                                    "moneyline": {
+                                        "home": {"close": {"odds": "+115"}},
+                                        "away": {"close": {"odds": "+225"}},
+                                    },
+                                    "drawOdds": {"moneyLine": 245},
+                                    "total": {
+                                        "over": {"close": {"odds": "+125"}},
+                                        "under": {"close": {"odds": "-165"}},
+                                    },
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+        self.source.matches = parse_scoreboard(
+            scoreboard, league="eng.1", league_label="Premier League"
+        )
+        summary = await self.engine.run_cycle("manual")
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["errors"], 0)
+        match = self.backend.find_by_ext("401878737")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["competition"], "Premier League")
+        self.assertEqual(
+            match["markets"]["matchResult"]["odds"],
+            {"home": 2.15, "draw": 3.45, "away": 3.25},
+        )
+        self.assertTrue(match["markets"]["doubleChance"]["enabled"])
+        self.assertIsNotNone(match["markets"]["doubleChance"]["odds"]["homeOrDraw"])
+        self.assertEqual(
+            match["markets"]["totals"]["odds"], {"over": 2.25, "under": 1.606}
+        )
+        self.assertEqual(match["markets"]["totals"]["line"], 2.5)
+
     async def test_skips_without_complete_odds_only_once(self):
         incomplete = default_odds(draw=None)
         candidate = make_match("e1", starts_at=BASE + timedelta(hours=10))
@@ -359,7 +465,7 @@ class CreationTests(EngineTestCase):
         self.assertEqual(len(self.actions(action="skip")), 1)
 
     async def test_respects_window_and_kickoff(self):
-        far = make_match("far", starts_at=BASE + timedelta(hours=100))
+        far = make_match("far", starts_at=BASE + timedelta(hours=200))
         started = make_match("started", starts_at=BASE - timedelta(minutes=5))
         self.source.matches = [far, started]
         summary = await self.engine.run_cycle()
@@ -721,6 +827,241 @@ class ReconciliationTests(EngineTestCase):
         self.assertIn("Backend en panne", status["lastError"])
         errors = self.actions(action="error")
         self.assertEqual(errors[0]["status"], "error")
+
+
+class MultiSportEngineTests(EngineTestCase):
+    def _nba_odds(self, **overrides):
+        values = {
+            "home": 1.667,
+            "away": 2.3,
+            "over": 1.909,
+            "under": 1.909,
+            "totals_line": 219.5,
+            "handicap_line": -2.5,
+            "handicap_home": 1.909,
+            "handicap_away": 1.909,
+        }
+        values.update(overrides)
+        return SourceOdds(**values)
+
+    async def test_creates_nba_match_with_two_way_result_handicap_and_total(self):
+        self.source.matches = [
+            make_match(
+                "nba-1",
+                league="nba",
+                label="NBA",
+                home="Lakers",
+                away="Celtics",
+                sport="basketball",
+                odds=self._nba_odds(),
+            )
+        ]
+        self.config.leagues = ["nba"]
+        summary = await self.engine.run_cycle("manual")
+        self.assertEqual(summary["created"], 1)
+        self.assertEqual(summary["errors"], 0)
+        match = self.backend.find_by_ext("nba-1")
+        self.assertIsNotNone(match)
+        self.assertEqual(match["sport"], "basketball")
+        markets = match["markets"]
+        self.assertTrue(markets["matchResult"]["enabled"])
+        self.assertEqual(
+            markets["matchResult"]["odds"],
+            {"home": 1.667, "draw": None, "away": 2.3},
+        )
+        self.assertFalse(markets["doubleChance"]["enabled"])
+        self.assertFalse(markets["drawNoBet"]["enabled"])
+        self.assertTrue(markets["handicap"]["enabled"])
+        self.assertEqual(markets["handicap"]["line"], -2.5)
+        self.assertEqual(
+            markets["handicap"]["odds"], {"home": 1.909, "away": 1.909}
+        )
+        self.assertTrue(markets["totals"]["enabled"])
+        self.assertEqual(markets["totals"]["line"], 219.5)
+        self.assertEqual(markets["totals"]["odds"], {"over": 1.909, "under": 1.909})
+        payload = self.backend.calls[0][1]
+        self.assertEqual(payload["sport"], "basketball")
+        self.assertNotIn("draw", payload["odds"])
+        import_calls = [call for call in self.backend.calls if call[0] == "import"]
+        self.assertEqual(import_calls[-1][1]["markets"]["drawNoBet"], False)
+        self.assertEqual(import_calls[-1][1]["markets"]["doubleChance"], False)
+
+    async def test_nba_match_without_handicap_is_created_with_explicit_flags(self):
+        self.source.matches = [
+            make_match(
+                "nba-2",
+                league="nba",
+                label="NBA",
+                home="Knicks",
+                away="Heat",
+                sport="basketball",
+                odds=self._nba_odds(
+                    handicap_line=None, handicap_home=None, handicap_away=None
+                ),
+            )
+        ]
+        self.config.leagues = ["nba"]
+        summary = await self.engine.run_cycle("manual")
+        self.assertEqual(summary["created"], 1)
+        payload = [call for call in self.backend.calls if call[0] == "import"][-1][1]
+        self.assertEqual(
+            payload["markets"],
+            {
+                "matchResult": True,
+                "doubleChance": False,
+                "totals": True,
+                "handicap": False,
+                "drawNoBet": False,
+            },
+        )
+        self.assertNotIn("handicapLine", payload)
+        self.assertNotIn("handicapHome", payload["odds"])
+        self.assertNotIn("handicapAway", payload["odds"])
+        match = self.backend.find_by_ext("nba-2")
+        self.assertFalse(match["markets"]["handicap"]["enabled"])
+        self.assertTrue(match["markets"]["totals"]["enabled"])
+
+    async def test_nba_without_away_moneyline_is_skipped(self):
+        self.source.matches = [
+            make_match(
+                "nba-3",
+                league="nba",
+                label="NBA",
+                sport="basketball",
+                odds=SourceOdds(
+                    home=1.667,
+                    over=1.909,
+                    under=1.909,
+                    totals_line=219.5,
+                ),
+            )
+        ]
+        self.config.leagues = ["nba"]
+        summary = await self.engine.run_cycle("manual")
+        self.assertEqual(summary["created"], 0)
+        self.assertEqual(summary["skipped"], 1)
+        self.assertIsNone(self.backend.find_by_ext("nba-3"))
+
+    async def test_football_payload_includes_handicap_and_draw_no_bet(self):
+        odds = default_odds(
+            handicap_line=-1.5,
+            handicap_home=1.952,
+            handicap_away=1.87,
+            draw_no_bet_home=1.371,
+            draw_no_bet_away=2.991,
+        )
+        self.source.matches = [
+            make_match("e1", starts_at=BASE + timedelta(hours=24), odds=odds)
+        ]
+        summary = await self.engine.run_cycle("manual")
+        self.assertEqual(summary["created"], 1)
+        match = self.backend.find_by_ext("e1")
+        markets = match["markets"]
+        self.assertTrue(markets["handicap"]["enabled"])
+        self.assertEqual(markets["handicap"]["line"], -1.5)
+        self.assertEqual(
+            markets["handicap"]["odds"], {"home": 1.952, "away": 1.87}
+        )
+        self.assertTrue(markets["drawNoBet"]["enabled"])
+        self.assertEqual(
+            markets["drawNoBet"]["odds"], {"home": 1.371, "away": 2.991}
+        )
+        payload = [call for call in self.backend.calls if call[0] == "import"][-1][1]
+        self.assertEqual(
+            payload["markets"],
+            {
+                "matchResult": True,
+                "doubleChance": True,
+                "totals": True,
+                "handicap": True,
+                "drawNoBet": True,
+            },
+        )
+        self.assertEqual(payload["handicapLine"], -1.5)
+
+    async def test_refreshes_when_handicap_line_or_draw_no_bet_changes(self):
+        starts = BASE + timedelta(hours=10)
+        odds = default_odds(
+            handicap_line=-1.5,
+            handicap_home=1.952,
+            handicap_away=1.87,
+            draw_no_bet_home=1.371,
+            draw_no_bet_away=2.991,
+        )
+        match = self.backend.seed(
+            "e1",
+            starts_at=starts,
+            odds=default_odds(),
+            sport="football",
+        )
+        # Le match existant n'a ni handicap ni nul remboursé : le premier
+        # cycle doit rafraîchir pour activer les nouveaux marchés.
+        self.source.matches = [make_match("e1", starts_at=starts, odds=odds)]
+        first = await self.engine.run_cycle()
+        self.assertEqual(first["refreshed"], 1)
+        self.assertTrue(self.backend.matches[match["id"]]["markets"]["handicap"]["enabled"])
+
+        second = await self.engine.run_cycle()
+        self.assertEqual(second["refreshed"], 0)
+
+        moved = default_odds(
+            handicap_line=-2.5,
+            handicap_home=1.952,
+            handicap_away=1.87,
+            draw_no_bet_home=1.371,
+            draw_no_bet_away=2.991,
+        )
+        self.source.matches = [make_match("e1", starts_at=starts, odds=moved)]
+        third = await self.engine.run_cycle()
+        self.assertEqual(third["refreshed"], 1)
+        self.assertEqual(
+            self.backend.matches[match["id"]]["markets"]["handicap"]["line"], -2.5
+        )
+
+        changed_odds = default_odds(
+            handicap_line=-2.5,
+            handicap_home=1.952,
+            handicap_away=1.87,
+            draw_no_bet_home=1.45,
+            draw_no_bet_away=2.8,
+        )
+        self.source.matches = [make_match("e1", starts_at=starts, odds=changed_odds)]
+        fourth = await self.engine.run_cycle()
+        self.assertEqual(fourth["refreshed"], 1)
+        self.assertEqual(
+            self.backend.matches[match["id"]]["markets"]["drawNoBet"]["odds"]["home"],
+            1.45,
+        )
+
+    async def test_live_import_payload_disables_all_five_markets_for_nba(self):
+        self.source.matches = [
+            make_match(
+                "nba-live",
+                league="nba",
+                label="NBA",
+                sport="basketball",
+                state=STATE_LIVE,
+                starts_at=BASE - timedelta(minutes=5),
+                home_goals=12,
+                away_goals=10,
+                minute=8,
+                period="Q1",
+                odds=SourceOdds(),
+            )
+        ]
+        self.config.leagues = ["nba"]
+        summary = await self.engine.run_cycle()
+        self.assertEqual(summary["liveCreated"], 1)
+        match = self.backend.find_by_ext("nba-live")
+        self.assertEqual(match["sport"], "basketball")
+        for market in (
+            "matchResult",
+            "doubleChance",
+            "totals",
+            "handicap",
+            "drawNoBet",
+        ):
+            self.assertFalse(match["markets"][market]["enabled"])
 
 
 if __name__ == "__main__":

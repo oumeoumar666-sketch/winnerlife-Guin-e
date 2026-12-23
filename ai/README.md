@@ -41,7 +41,7 @@ classe) et s'administre depuis **Gestion WinnerLife** (écran « IA autonome »)
 Toutes les `scan_interval_seconds` secondes (180 s par défaut, 30 à 3600) :
 
 1. lecture des scoreboards ESPN de la veille au dernier jour de la fenêtre
-   (`prematch_window_hours`, 72 h par défaut), avec cache (3 min pour le jour
+   (`prematch_window_hours`, 168 h par défaut), avec cache (3 min pour le jour
    courant, 15 min pour les jours futurs) et six requêtes en parallèle ;
 2. récupération des matchs gérés par l'IA dans le backend (`upcoming` +
    `live`) ;
@@ -73,7 +73,7 @@ Les matchs saisis manuellement (`aiManaged: false`) ne sont jamais touchés.
 | `require_odds` | `true` | Aucune création sans cotes 1X2 complètes |
 | `max_matches_per_cycle` | `8` | Plafond de créations par cycle (1 à 30) |
 | `max_managed_matches` | `60` | Plafond de matchs actifs gérés par l'IA (5 à 200) |
-| `prematch_window_hours` | `72` | Fenêtre de création des matchs à venir (6 à 168) |
+| `prematch_window_hours` | `168` | Fenêtre de création des matchs à venir (6 à 168) |
 | `close_before_seconds` | `120` | Clôture anticipée avant le coup d'envoi (0 à 1800) |
 | `settle_delay_seconds` | `180` | Délai de vérification avant règlement (0 à 3600) |
 | `live_create_window_minutes` | `30` | Délai max après le coup d'envoi pour importer un direct (5 à 120) |
@@ -114,6 +114,35 @@ service IA n'est pas lancé, l'admin affiche « service injoignable ».
 Le service n'écoute que sur `127.0.0.1` et exige
 `Authorization: Bearer <AI_SERVICE_TOKEN>` sur toutes les routes sauf
 `/health`.
+
+## Déploiement sur Render
+
+Le service IA ne peut pas rester sur le PC si le backend tourne sur Render :
+`http://127.0.0.1:8010` désigne le conteneur Render du backend, pas votre
+machine. Déployer `ai/` comme **second service Web Render** (le blueprint
+`render.yaml` à la racine le déclare sous le nom `winnerlife-ai`) :
+
+- racine du dépôt : `ai` ;
+- build : `pip install -r requirements.txt` ;
+- démarrage : `uvicorn app.main:app --host 0.0.0.0 --port $PORT` ;
+- health check : `/health` ;
+- variables :
+  - `AI_SERVICE_TOKEN` : secret long, identique à celui du backend ;
+  - `ADMIN_TOKEN` : identique à `ADMIN_TOKEN` du backend ;
+  - `BACKEND_URL=https://<backend>.onrender.com` (sans `/api`) ;
+  - `AI_DB_PATH=/var/data/ai.sqlite3` avec un disque persistant monté sur
+    `/var/data` (sinon la base SQLite est perdue à chaque redéploiement) ;
+  - `AI_DISABLE_SCHEDULER=0`.
+
+Côté backend Render, définir `AI_SERVICE_URL=https://winnerlife-ai.onrender.com`
+(ou l'URL réelle du service IA) et le même `AI_SERVICE_TOKEN`, puis
+redéployer. Vérifier dans Gestion WinnerLife → **IA autonome** que le backend
+est joignable et que le service répond.
+
+Sur l'offre Render gratuite, un service Web est mis en veille après 15 minutes
+sans trafic : le planificateur s'arrête et le premier appel après réveil peut
+dépasser le délai de 20 s du proxy (`ai_unavailable`). Pour une IA active la
+nuit et en journée, utiliser une instance toujours active (`starter`).
 
 ## Routes du service (relayées par `/api/admin/ai/*`)
 
