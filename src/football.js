@@ -1,34 +1,104 @@
 'use strict';
 
-// Règles du module paris sportifs football : validation des saisies
-// administrateur (équipes, heure, marchés, cotes, score), calcul des gains et
+// Règles du module paris sportifs : validation des saisies administrateur
+// (sport, équipes, heure, marchés, cotes, ligne, score), calcul des gains et
 // évaluation des sélections. Aucune écriture ici : le stockage, les débits et
 // les crédits vivent dans src/store.js, l'autorité reste côté serveur.
+//
+// Sports pris en charge :
+// - football (soccer) : 1X2, double chance, remis à zéro (drawNoBet), handicap
+//   et total de buts ;
+// - basketball et football américain : résultat à deux issues (pas de nul),
+//   handicap (spread) et total de points.
+//
+// Les lignes de handicap sont stockées en millièmes signés du point de vue de
+// l'équipe à domicile (ex. -2,5 → -2500) ; la ligne figée sur un pari est
+// celle de l'équipe choisie (+2,5 pour l'extérieur). Une ligne entière peut
+// produire un « push » : la sélection est alors annulée (void, cote 1,00).
 
 const { ApiError } = require('./errors');
 
+// Marchés historiques du football (compatibilité de l'API publique).
 const FOOTBALL_MARKETS = Object.freeze([
   'matchResult',
   'doubleChance',
   'totals',
 ]);
 
+// Tous les marchés gérés par le module, tous sports confondus.
+const FOOTBALL_ALL_MARKETS = Object.freeze([
+  ...FOOTBALL_MARKETS,
+  'handicap',
+  'drawNoBet',
+]);
+
+const FOOTBALL_SPORTS = Object.freeze([
+  'football',
+  'basketball',
+  'american_football',
+]);
+
+const FOOTBALL_SPORT_MARKETS = Object.freeze({
+  football: FOOTBALL_ALL_MARKETS,
+  basketball: Object.freeze(['matchResult', 'handicap', 'totals']),
+  american_football: Object.freeze(['matchResult', 'handicap', 'totals']),
+});
+
 const FOOTBALL_SELECTIONS = Object.freeze({
   matchResult: Object.freeze(['home', 'draw', 'away']),
   doubleChance: Object.freeze(['homeOrDraw', 'homeOrAway', 'drawOrAway']),
   totals: Object.freeze(['over', 'under']),
+  handicap: Object.freeze(['home', 'away']),
+  drawNoBet: Object.freeze(['home', 'away']),
 });
 
-const FOOTBALL_ALL_SELECTIONS = Object.freeze(
-  FOOTBALL_MARKETS.flatMap((market) => [...FOOTBALL_SELECTIONS[market]]),
-);
+// Clés de l'objet `odds` (entrée admin et `markets.oddsMilli` stocké).
+const FOOTBALL_ODDS_KEYS = Object.freeze([
+  'home',
+  'draw',
+  'away',
+  'homeOrDraw',
+  'homeOrAway',
+  'drawOrAway',
+  'over',
+  'under',
+  'handicapHome',
+  'handicapAway',
+  'drawNoBetHome',
+  'drawNoBetAway',
+]);
+
+// Correspondance marché + sélection → clé de cote stockée.
+const FOOTBALL_ODDS_KEY = Object.freeze({
+  matchResult: Object.freeze({ home: 'home', draw: 'draw', away: 'away' }),
+  doubleChance: Object.freeze({
+    homeOrDraw: 'homeOrDraw',
+    homeOrAway: 'homeOrAway',
+    drawOrAway: 'drawOrAway',
+  }),
+  totals: Object.freeze({ over: 'over', under: 'under' }),
+  handicap: Object.freeze({ home: 'handicapHome', away: 'handicapAway' }),
+  drawNoBet: Object.freeze({
+    home: 'drawNoBetHome',
+    away: 'drawNoBetAway',
+  }),
+});
+
+// Conservé pour les appelants existants : liste plate des clés de cotes.
+const FOOTBALL_ALL_SELECTIONS = FOOTBALL_ODDS_KEYS;
 
 const FOOTBALL_MIN_STAKE_GNF = 100;
 const FOOTBALL_MAX_STAKE_GNF = 500000;
 const FOOTBALL_MIN_ODDS_MILLI = 1010; // 1,01
 const FOOTBALL_MAX_ODDS_MILLI = 100000; // 100,00
-const FOOTBALL_MAX_GOALS = 30;
+const FOOTBALL_MAX_GOALS = 30; // score maximal en football
+const FOOTBALL_MAX_POINTS = 300; // score maximal en basket / football US
 const FOOTBALL_DEFAULT_TOTALS_LINE_MILLI = 2500; // 2,5 buts
+const FOOTBALL_DEFAULT_TOTALS_LINE_BY_SPORT = Object.freeze({
+  football: 2500,
+  basketball: 220000, // 220 points
+  american_football: 45000, // 45 points
+});
 
 // Paris combinés : une sélection par match, de 2 à 8 matchs, cote totale
 // plafonnée à 1000,00 pour garder des gains maîtrisés.
@@ -51,6 +121,36 @@ function normalizeText(raw, { min, max, code, label }) {
     );
   }
   return text;
+}
+
+/** Sport normalisé (`football` par défaut). */
+function normalizeSport(raw) {
+  if (raw === undefined || raw === null) return 'football';
+  const text = String(raw).trim().toLowerCase();
+  if (!text) return 'football';
+  if (!FOOTBALL_SPORTS.includes(text)) {
+    throw new ApiError('invalid_sport', 'Sport inconnu');
+  }
+  return text;
+}
+
+function sportMaxScore(sport) {
+  return normalizeSport(sport) === 'football'
+    ? FOOTBALL_MAX_GOALS
+    : FOOTBALL_MAX_POINTS;
+}
+
+function sportUnit(sport) {
+  return normalizeSport(sport) === 'football' ? 'buts' : 'points';
+}
+
+/** Sélections réellement proposées pour un marché et un sport. */
+function selectionsFor(sport, market) {
+  const selections = FOOTBALL_SELECTIONS[market] ?? [];
+  if (normalizeSport(sport) !== 'football' && market === 'matchResult') {
+    return selections.filter((selection) => selection !== 'draw');
+  }
+  return [...selections];
 }
 
 function normalizeTeamName(raw, side) {
@@ -110,7 +210,7 @@ function normalizeExternalId(raw) {
   return text;
 }
 
-function parseLiveGoals(raw, label) {
+function parseLiveGoals(raw, label, max) {
   if (raw === null || raw === undefined || raw === '') {
     throw new ApiError(
       'invalid_live_score',
@@ -118,10 +218,10 @@ function parseLiveGoals(raw, label) {
     );
   }
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0 || value > FOOTBALL_MAX_GOALS) {
+  if (!Number.isInteger(value) || value < 0 || value > max) {
     throw new ApiError(
       'invalid_live_score',
-      `Score en direct invalide (${label}, 0 à ${FOOTBALL_MAX_GOALS})`,
+      `Score en direct invalide (${label}, 0 à ${max})`,
     );
   }
   return value;
@@ -132,12 +232,13 @@ function parseLiveGoals(raw, label) {
  * période. La minute est indicative ; le score et le statut restent la seule
  * autorité de règlement.
  */
-function normalizeLiveState(input = {}, { now = Date.now() } = {}) {
+function normalizeLiveState(input = {}, { now = Date.now(), sport = 'football' } = {}) {
   if (input == null || typeof input !== 'object' || Array.isArray(input)) {
     throw new ApiError('invalid_live_state', 'État en direct invalide');
   }
-  const homeGoals = parseLiveGoals(input.homeGoals, 'domicile');
-  const awayGoals = parseLiveGoals(input.awayGoals, 'extérieur');
+  const max = sportMaxScore(sport);
+  const homeGoals = parseLiveGoals(input.homeGoals, 'domicile', max);
+  const awayGoals = parseLiveGoals(input.awayGoals, 'extérieur', max);
   let minute = null;
   if (
     input.minute !== undefined &&
@@ -213,25 +314,76 @@ function parseOddsMilli(value) {
   return milli;
 }
 
-/** Ligne de buts (2,5…) → millièmes entiers (2500), par pas d'un demi-but. */
-function parseTotalsLineMilli(value) {
-  const numeric =
-    typeof value === 'number'
-      ? value
-      : typeof value === 'string' && value.trim() !== ''
-        ? Number(value.replace(',', '.'))
-        : Number.NaN;
-  if (!Number.isFinite(numeric)) {
-    throw new ApiError(
-      'invalid_totals_line',
-      'Ligne de buts invalide (0,5 à 9,5 par pas de 0,5)',
-    );
+function parseLineNumber(value) {
+  return typeof value === 'number'
+    ? value
+    : typeof value === 'string' && value.trim() !== ''
+      ? Number(value.replace(',', '.'))
+      : Number.NaN;
+}
+
+/**
+ * Ligne de total (buts ou points) → millièmes entiers.
+ * Football : 0,5 à 9,5 par pas d'un demi-but (historique).
+ * Basket / football américain : 20 à 300 points par pas d'un demi-point
+ * (une ligne entière est possible et produit un remboursement si le total
+ * tombe exactement dessus).
+ */
+function parseTotalsLineMilli(value, { sport = 'football' } = {}) {
+  const kind = normalizeSport(sport);
+  const numeric = parseLineNumber(value);
+  if (kind === 'football') {
+    const milli = Math.round(numeric * 1000);
+    if (
+      !Number.isFinite(numeric) ||
+      milli < 500 ||
+      milli > 9500 ||
+      milli % 1000 !== 500
+    ) {
+      throw new ApiError(
+        'invalid_totals_line',
+        'Ligne de buts invalide (0,5 à 9,5 par pas de 0,5)',
+      );
+    }
+    return milli;
   }
   const milli = Math.round(numeric * 1000);
-  if (milli < 500 || milli > 9500 || milli % 1000 !== 500) {
+  if (
+    !Number.isFinite(numeric) ||
+    milli < 20000 ||
+    milli > 300000 ||
+    milli % 500 !== 0
+  ) {
     throw new ApiError(
       'invalid_totals_line',
-      'Ligne de buts invalide (0,5 à 9,5 par pas de 0,5)',
+      'Ligne de points invalide (20 à 300 par pas de 0,5)',
+    );
+  }
+  return milli;
+}
+
+/**
+ * Ligne de handicap (spread) du point de vue de l'équipe à domicile, en
+ * millièmes signés : ex. -2,5 → -2500, +7 → +7000. Par pas de 0,5, jamais
+ * nulle. Football : 0,5 à 9,5 ; autres sports : 0,5 à 30 points.
+ */
+function parseHandicapLineMilli(value, { sport = 'football' } = {}) {
+  const kind = normalizeSport(sport);
+  const numeric = parseLineNumber(value);
+  const max = kind === 'football' ? 9500 : 30000;
+  const milli = Math.round(numeric * 1000);
+  if (
+    !Number.isFinite(numeric) ||
+    milli === 0 ||
+    Math.abs(milli) < 500 ||
+    Math.abs(milli) > max ||
+    Math.abs(milli) % 500 !== 0
+  ) {
+    throw new ApiError(
+      'invalid_handicap_line',
+      kind === 'football'
+        ? 'Ligne de handicap invalide (0,5 à 9,5, par pas de 0,5, signée)'
+        : 'Ligne de handicap invalide (0,5 à 30 points, par pas de 0,5, signée)',
     );
   }
   return milli;
@@ -247,30 +399,74 @@ function emptyOddsMilli() {
     drawOrAway: null,
     over: null,
     under: null,
+    handicapHome: null,
+    handicapAway: null,
+    drawNoBetHome: null,
+    drawNoBetAway: null,
   };
+}
+
+/** Clé de cote stockée pour un marché et une sélection (ou null). */
+function oddsKeyFor(market, selection) {
+  return FOOTBALL_ODDS_KEY[market]?.[selection] ?? null;
+}
+
+/**
+ * Ligne figée sur un pari pour le marché et la sélection choisis :
+ * - totals : ligne commune du match ;
+ * - handicap : ligne du point de vue de l'équipe sélectionnée (domicile :
+ *   ligne du match ; extérieur : opposé) ;
+ * - autres marchés : aucune ligne.
+ */
+function selectionLineMilliFor(markets, market, selection) {
+  if (!markets) return null;
+  if (market === 'totals') return markets.totalsLineMilli ?? null;
+  if (market === 'handicap') {
+    if (markets.handicapLineMilli == null) return null;
+    return selection === 'home'
+      ? markets.handicapLineMilli
+      : -markets.handicapLineMilli;
+  }
+  return null;
 }
 
 /**
  * Fusionne les marchés/cotes reçus avec l'état précédent (création ou mise à
  * jour). Retourne la forme canonique stockée :
- * `{ matchResult, doubleChance, totals, totalsLineMilli, oddsMilli }`.
+ * `{ matchResult, doubleChance, totals, handicap, drawNoBet,
+ *    totalsLineMilli, handicapLineMilli, oddsMilli }`.
  * `allowEmpty` autorise un match sans marché : réservé à l'import d'un match
  * déjà en direct (les paris sont alors fermés, aucun marché n'est proposé).
+ *
+ * Compatibilité : à la création d'un match de football sans `markets`, seuls
+ * les trois marchés historiques (1X2, double chance, totaux) sont activés.
+ * `handicap` et `drawNoBet` doivent être demandés explicitement. Pour les
+ * autres sports, les marchés du sport (résultat à deux issues, handicap,
+ * total) sont activés par défaut.
  */
-function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {}) {
+function resolveMarkets(
+  body = {},
+  previous = null,
+  { allowEmpty = false, sport = 'football' } = {},
+) {
+  const kind = normalizeSport(sport);
+  const allowedMarkets = FOOTBALL_SPORT_MARKETS[kind];
   const isCreate = previous == null;
   const base = previous ?? {
     matchResult: false,
     doubleChance: false,
     totals: false,
-    totalsLineMilli: FOOTBALL_DEFAULT_TOTALS_LINE_MILLI,
+    handicap: false,
+    drawNoBet: false,
+    totalsLineMilli: FOOTBALL_DEFAULT_TOTALS_LINE_BY_SPORT[kind],
+    handicapLineMilli: null,
     oddsMilli: emptyOddsMilli(),
   };
-  const flags = {
-    matchResult: Boolean(base.matchResult),
-    doubleChance: Boolean(base.doubleChance),
-    totals: Boolean(base.totals),
-  };
+  const flags = {};
+  for (const market of FOOTBALL_ALL_MARKETS) {
+    flags[market] =
+      allowedMarkets.includes(market) && Boolean(base[market]);
+  }
 
   if (body.markets !== undefined) {
     if (
@@ -281,7 +477,7 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
       throw new ApiError('invalid_markets', 'Marchés invalides');
     }
     for (const [key, value] of Object.entries(body.markets)) {
-      if (!FOOTBALL_MARKETS.includes(key)) {
+      if (!FOOTBALL_ALL_MARKETS.includes(key)) {
         throw new ApiError('invalid_markets', `Marché inconnu : ${key}`);
       }
       if (typeof value !== 'boolean') {
@@ -290,15 +486,47 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
           `Le marché ${key} doit valoir true ou false`,
         );
       }
+      if (!allowedMarkets.includes(key)) {
+        if (value) {
+          throw new ApiError(
+            'invalid_markets',
+            `Le marché ${key} n’est pas disponible pour ce sport`,
+          );
+        }
+        flags[key] = false;
+        continue;
+      }
       flags[key] = value;
     }
   } else if (isCreate) {
-    for (const market of FOOTBALL_MARKETS) flags[market] = true;
+    const defaults =
+      kind === 'football' ? FOOTBALL_MARKETS : FOOTBALL_SPORT_MARKETS[kind];
+    for (const market of defaults) flags[market] = true;
   }
 
   let totalsLineMilli = base.totalsLineMilli;
+  if (totalsLineMilli == null) {
+    totalsLineMilli = FOOTBALL_DEFAULT_TOTALS_LINE_BY_SPORT[kind];
+  }
   if (body.totalsLine !== undefined && body.totalsLine !== null) {
-    totalsLineMilli = parseTotalsLineMilli(body.totalsLine);
+    totalsLineMilli = parseTotalsLineMilli(body.totalsLine, { sport: kind });
+  }
+
+  let handicapLineMilli = base.handicapLineMilli ?? null;
+  if (
+    body.handicapLine !== undefined &&
+    body.handicapLine !== null &&
+    body.handicapLine !== ''
+  ) {
+    handicapLineMilli = parseHandicapLineMilli(body.handicapLine, {
+      sport: kind,
+    });
+  }
+  if (flags.handicap && handicapLineMilli == null) {
+    throw new ApiError(
+      'missing_handicap_line',
+      'Renseignez la ligne de handicap (ex. -1,5 pour le domicile)',
+    );
   }
 
   const oddsInput = {};
@@ -311,17 +539,31 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
       throw new ApiError('invalid_odds', 'Cotes invalides');
     }
     for (const [key, value] of Object.entries(body.odds)) {
-      if (!FOOTBALL_ALL_SELECTIONS.includes(key)) {
+      if (!FOOTBALL_ODDS_KEYS.includes(key)) {
         throw new ApiError('invalid_odds', `Sélection inconnue : ${key}`);
       }
       oddsInput[key] = value === null ? null : parseOddsMilli(value);
     }
   }
 
-  for (const market of FOOTBALL_MARKETS) {
-    if (flags[market]) continue;
+  if (kind !== 'football' && oddsInput.draw != null) {
+    throw new ApiError(
+      'invalid_odds',
+      'Le match nul n’existe pas pour ce sport : retirez la cote « draw »',
+    );
+  }
+
+  for (const market of FOOTBALL_ALL_MARKETS) {
+    if (flags[market] && allowedMarkets.includes(market)) continue;
     for (const selection of FOOTBALL_SELECTIONS[market]) {
-      if (oddsInput[selection] != null) {
+      const key = FOOTBALL_ODDS_KEY[market][selection];
+      if (oddsInput[key] != null) {
+        if (!allowedMarkets.includes(market)) {
+          throw new ApiError(
+            'market_disabled',
+            `Le marché ${market} n’est pas disponible pour ce sport : retirez ses cotes`,
+          );
+        }
         throw new ApiError(
           'market_disabled',
           `Le marché ${market} est désactivé : retirez ses cotes`,
@@ -332,15 +574,16 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
 
   const oddsMilli = emptyOddsMilli();
   let enabledCount = 0;
-  for (const market of FOOTBALL_MARKETS) {
-    if (!flags[market]) continue;
+  for (const market of FOOTBALL_ALL_MARKETS) {
+    if (!flags[market] || !allowedMarkets.includes(market)) continue;
     enabledCount += 1;
-    for (const selection of FOOTBALL_SELECTIONS[market]) {
+    for (const selection of selectionsFor(kind, market)) {
+      const key = FOOTBALL_ODDS_KEY[market][selection];
       let value;
-      if (Object.prototype.hasOwnProperty.call(oddsInput, selection)) {
-        value = oddsInput[selection];
+      if (Object.prototype.hasOwnProperty.call(oddsInput, key)) {
+        value = oddsInput[key];
       } else if (!isCreate && base[market]) {
-        value = base.oddsMilli[selection];
+        value = base.oddsMilli?.[key] ?? null;
       } else {
         value = null;
       }
@@ -350,7 +593,7 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
           `Cote manquante pour ${market}.${selection}`,
         );
       }
-      oddsMilli[selection] = value;
+      oddsMilli[key] = value;
     }
   }
   if (enabledCount === 0 && !allowEmpty) {
@@ -364,18 +607,28 @@ function resolveMarkets(body = {}, previous = null, { allowEmpty = false } = {})
     matchResult: flags.matchResult,
     doubleChance: flags.doubleChance,
     totals: flags.totals,
+    handicap: flags.handicap,
+    drawNoBet: flags.drawNoBet,
     totalsLineMilli,
+    handicapLineMilli,
     oddsMilli,
   };
 }
 
-function normalizeBetSelection(marketRaw, selectionRaw) {
+function normalizeBetSelection(marketRaw, selectionRaw, { sport = null } = {}) {
   const market = String(marketRaw ?? '').trim();
-  if (!FOOTBALL_MARKETS.includes(market)) {
+  if (!FOOTBALL_ALL_MARKETS.includes(market)) {
     throw new ApiError('invalid_market', 'Marché inconnu');
   }
+  const kind = sport == null ? null : normalizeSport(sport);
+  if (kind && !FOOTBALL_SPORT_MARKETS[kind].includes(market)) {
+    throw new ApiError('invalid_market', 'Marché indisponible pour ce sport');
+  }
   const selection = String(selectionRaw ?? '').trim();
-  if (!FOOTBALL_SELECTIONS[market].includes(selection)) {
+  if (
+    !FOOTBALL_SELECTIONS[market].includes(selection) ||
+    (kind && kind !== 'football' && selection === 'draw')
+  ) {
     throw new ApiError(
       'invalid_selection',
       'Sélection inconnue pour ce marché',
@@ -387,7 +640,8 @@ function normalizeBetSelection(marketRaw, selectionRaw) {
 /**
  * Valide les sélections d'un pari combiné : 2 à 8 matchs, une seule
  * sélection par match, marché et issue connus. La cote et le libellé sont
- * figés plus tard par le stockage à partir de l'état serveur du match.
+ * figés plus tard par le stockage à partir de l'état serveur du match (qui
+ * revalide le marché par rapport au sport du match).
  */
 function normalizeComboSelections(rawSelections) {
   if (!Array.isArray(rawSelections)) {
@@ -480,7 +734,7 @@ function normalizeBetAmount(value) {
   return amount;
 }
 
-function parseGoals(value, label) {
+function parseGoals(value, label, max) {
   if (
     typeof value !== 'number' &&
     (typeof value !== 'string' || value.trim() === '')
@@ -488,23 +742,20 @@ function parseGoals(value, label) {
     throw new ApiError('invalid_score', 'Score invalide');
   }
   const numeric = Number(value);
-  if (
-    !Number.isInteger(numeric) ||
-    numeric < 0 ||
-    numeric > FOOTBALL_MAX_GOALS
-  ) {
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric > max) {
     throw new ApiError(
       'invalid_score',
-      `Score invalide : ${label} entre 0 et ${FOOTBALL_MAX_GOALS}`,
+      `Score invalide : ${label} entre 0 et ${max}`,
     );
   }
   return numeric;
 }
 
-function validateScore(homeGoals, awayGoals) {
+function validateScore(homeGoals, awayGoals, { sport = 'football' } = {}) {
+  const max = sportMaxScore(sport);
   return {
-    homeGoals: parseGoals(homeGoals, 'buts à domicile'),
-    awayGoals: parseGoals(awayGoals, 'buts à l’extérieur'),
+    homeGoals: parseGoals(homeGoals, 'buts à domicile', max),
+    awayGoals: parseGoals(awayGoals, 'buts à l’extérieur', max),
   };
 }
 
@@ -514,27 +765,75 @@ function footballOutcome(score) {
   return 'draw';
 }
 
-/** La sélection gagne-t-elle pour le score final donné ? */
-function selectionWins(bet, score) {
+/**
+ * Issue d'une sélection pour le score final : `won`, `lost` ou `void`
+ * (handicap ou total tombant exactement sur la ligne, ou match nul sur un
+ * pari remis à zéro). Le nul sur un match à deux issues (basket, football
+ * américain) est refusé par le stockage à la création du match.
+ */
+function selectionOutcome(bet, score) {
   const outcome = footballOutcome(score);
   switch (bet.market) {
     case 'matchResult':
-      return outcome === bet.selection;
+      return outcome === bet.selection ? 'won' : 'lost';
     case 'doubleChance':
-      if (bet.selection === 'homeOrDraw') return outcome !== 'away';
-      if (bet.selection === 'homeOrAway') return outcome !== 'draw';
-      if (bet.selection === 'drawOrAway') return outcome !== 'home';
-      return false;
+      if (bet.selection === 'homeOrDraw') {
+        return outcome !== 'away' ? 'won' : 'lost';
+      }
+      if (bet.selection === 'homeOrAway') {
+        return outcome !== 'draw' ? 'won' : 'lost';
+      }
+      if (bet.selection === 'drawOrAway') {
+        return outcome !== 'home' ? 'won' : 'lost';
+      }
+      return 'lost';
     case 'totals': {
-      if (bet.lineMilli == null) return false;
+      if (bet.lineMilli == null) return 'lost';
       const totalMilli = (score.homeGoals + score.awayGoals) * 1000;
-      if (bet.selection === 'over') return totalMilli > bet.lineMilli;
-      if (bet.selection === 'under') return totalMilli < bet.lineMilli;
-      return false;
+      if (totalMilli === bet.lineMilli) return 'void';
+      if (bet.selection === 'over') {
+        return totalMilli > bet.lineMilli ? 'won' : 'lost';
+      }
+      if (bet.selection === 'under') {
+        return totalMilli < bet.lineMilli ? 'won' : 'lost';
+      }
+      return 'lost';
     }
+    case 'handicap': {
+      if (bet.lineMilli == null) return 'lost';
+      // `lineMilli` est la ligne de l'équipe sélectionnée (celle de domicile
+      // pour `home`, son opposé pour `away`).
+      let adjusted;
+      let opponent;
+      if (bet.selection === 'home') {
+        adjusted = score.homeGoals * 1000 + bet.lineMilli;
+        opponent = score.awayGoals * 1000;
+      } else if (bet.selection === 'away') {
+        adjusted = score.awayGoals * 1000 + bet.lineMilli;
+        opponent = score.homeGoals * 1000;
+      } else {
+        return 'lost';
+      }
+      if (adjusted === opponent) return 'void';
+      return adjusted > opponent ? 'won' : 'lost';
+    }
+    case 'drawNoBet':
+      if (outcome === 'draw') return 'void';
+      if (bet.selection === 'home') {
+        return outcome === 'home' ? 'won' : 'lost';
+      }
+      if (bet.selection === 'away') {
+        return outcome === 'away' ? 'won' : 'lost';
+      }
+      return 'lost';
     default:
-      return false;
+      return 'lost';
   }
+}
+
+/** La sélection gagne-t-elle pour le score final donné ? (hors void) */
+function selectionWins(bet, score) {
+  return selectionOutcome(bet, score) === 'won';
 }
 
 /** Gain total (mise comprise) en GNF, arrondi à l'entier le plus proche. */
@@ -545,9 +844,16 @@ function footballPayoutGNF(stakeGNF, oddsMilli) {
 }
 
 function formatLineMilli(lineMilli) {
-  const whole = Math.floor(lineMilli / 1000);
-  const frac = String(lineMilli % 1000).padStart(3, '0').replace(/0+$/, '');
-  return frac ? `${whole},${frac}` : String(whole);
+  const sign = lineMilli < 0 ? '-' : '';
+  const abs = Math.abs(lineMilli);
+  const whole = Math.floor(abs / 1000);
+  const frac = String(abs % 1000).padStart(3, '0').replace(/0+$/, '');
+  return frac ? `${sign}${whole},${frac}` : `${sign}${whole}`;
+}
+
+function formatSignedLineMilli(lineMilli) {
+  if (lineMilli > 0) return `+${formatLineMilli(lineMilli)}`;
+  return formatLineMilli(lineMilli);
 }
 
 /** Libellé français d'une sélection, figé sur le pari au moment de la mise. */
@@ -566,8 +872,18 @@ function selectionLabel({ market, selection, lineMilli = null }, match) {
   }
   if (market === 'totals') {
     const prefix = selection === 'over' ? 'Plus' : 'Moins';
-    if (lineMilli == null) return `${prefix} de buts`;
-    return `${prefix} de ${formatLineMilli(lineMilli)} buts`;
+    const unit = sportUnit(match.sport);
+    if (lineMilli == null) return `${prefix} de ${unit}`;
+    return `${prefix} de ${formatLineMilli(lineMilli)} ${unit}`;
+  }
+  if (market === 'handicap') {
+    const team = selection === 'home' ? home : away;
+    if (lineMilli == null) return `Handicap ${team}`;
+    return `Handicap ${team} (${formatSignedLineMilli(lineMilli)})`;
+  }
+  if (market === 'drawNoBet') {
+    const team = selection === 'home' ? home : away;
+    return `Victoire ${team} (nul remboursé)`;
   }
   return selection;
 }
@@ -602,6 +918,7 @@ function serializeFootballMatch(match) {
     : null;
   return {
     id: match.id,
+    sport: normalizeSport(match.sport),
     homeTeam: match.homeTeam,
     awayTeam: match.awayTeam,
     competition: match.competition ?? null,
@@ -639,6 +956,25 @@ function serializeFootballMatch(match) {
             }
           : null,
       },
+      handicap: {
+        enabled: Boolean(markets.handicap),
+        line: markets.handicap ? markets.handicapLineMilli / 1000 : null,
+        odds: markets.handicap
+          ? {
+              home: milliToOdds(odds.handicapHome),
+              away: milliToOdds(odds.handicapAway),
+            }
+          : null,
+      },
+      drawNoBet: {
+        enabled: Boolean(markets.drawNoBet),
+        odds: markets.drawNoBet
+          ? {
+              home: milliToOdds(odds.drawNoBetHome),
+              away: milliToOdds(odds.drawNoBetAway),
+            }
+          : null,
+      },
     },
     score,
     result: score ? { outcome: footballOutcome(score) } : null,
@@ -658,6 +994,7 @@ function serializeFootballMatch(match) {
 function matchSummary(match) {
   return {
     id: match.id,
+    sport: normalizeSport(match.sport),
     homeTeam: match.homeTeam,
     awayTeam: match.awayTeam,
     competition: match.competition ?? null,
@@ -764,7 +1101,7 @@ function normalizeCancelReason(raw) {
 /**
  * Champs canoniques d'un match (création ou mise à jour). Les champs absents
  * d'une mise à jour conservent leur valeur précédente ; marchés et cotes sont
- * fusionnés par `resolveMarkets`.
+ * fusionnés par `resolveMarkets`. Le sport est figé à la création.
  */
 function resolveMatchFields(
   input = {},
@@ -779,6 +1116,22 @@ function resolveMatchFields(
     throw new ApiError('invalid_body', 'Données du match invalides');
   }
   const isCreate = previous == null;
+  let sport;
+  if (isCreate) {
+    sport = normalizeSport(input.sport);
+  } else {
+    const previousSport = normalizeSport(previous.sport);
+    sport =
+      input.sport === undefined || input.sport === null
+        ? previousSport
+        : normalizeSport(input.sport);
+    if (sport !== previousSport) {
+      throw new ApiError(
+        'invalid_sport',
+        'Le sport d’un match ne peut pas être modifié',
+      );
+    }
+  }
   const homeTeam =
     !isCreate && input.homeTeam === undefined
       ? previous.homeTeam
@@ -809,19 +1162,30 @@ function resolveMatchFields(
   }
   const markets = resolveMarkets(input, isCreate ? null : previous.markets, {
     allowEmpty: allowEmptyMarkets,
+    sport,
   });
-  return { homeTeam, awayTeam, competition, startsAt, markets };
+  return { sport, homeTeam, awayTeam, competition, startsAt, markets };
 }
 
 function publicConfig() {
+  const marketsBySport = {};
+  for (const sport of FOOTBALL_SPORTS) {
+    marketsBySport[sport] = [...FOOTBALL_SPORT_MARKETS[sport]];
+  }
   return {
     minStakeGNF: FOOTBALL_MIN_STAKE_GNF,
     maxStakeGNF: FOOTBALL_MAX_STAKE_GNF,
     minOdds: FOOTBALL_MIN_ODDS_MILLI / 1000,
     maxOdds: FOOTBALL_MAX_ODDS_MILLI / 1000,
     maxGoals: FOOTBALL_MAX_GOALS,
+    maxPoints: FOOTBALL_MAX_POINTS,
+    // `markets` reste la liste historique (compatibilité) ; `marketsBySport`
+    // expose tous les marchés disponibles selon le sport.
     markets: [...FOOTBALL_MARKETS],
+    marketsBySport,
+    sports: [...FOOTBALL_SPORTS],
     selections: FOOTBALL_SELECTIONS,
+    oddsKeys: [...FOOTBALL_ODDS_KEYS],
     comboMinLegs: FOOTBALL_COMBO_MIN_LEGS,
     comboMaxLegs: FOOTBALL_COMBO_MAX_LEGS,
     maxComboOdds: FOOTBALL_MAX_COMBO_ODDS_MILLI / 1000,
@@ -830,17 +1194,28 @@ function publicConfig() {
 
 module.exports = {
   FOOTBALL_MARKETS,
+  FOOTBALL_ALL_MARKETS,
+  FOOTBALL_SPORTS,
+  FOOTBALL_SPORT_MARKETS,
   FOOTBALL_SELECTIONS,
   FOOTBALL_ALL_SELECTIONS,
+  FOOTBALL_ODDS_KEYS,
+  FOOTBALL_ODDS_KEY,
   FOOTBALL_MIN_STAKE_GNF,
   FOOTBALL_MAX_STAKE_GNF,
   FOOTBALL_MIN_ODDS_MILLI,
   FOOTBALL_MAX_ODDS_MILLI,
   FOOTBALL_MAX_GOALS,
+  FOOTBALL_MAX_POINTS,
   FOOTBALL_DEFAULT_TOTALS_LINE_MILLI,
+  FOOTBALL_DEFAULT_TOTALS_LINE_BY_SPORT,
   FOOTBALL_COMBO_MIN_LEGS,
   FOOTBALL_COMBO_MAX_LEGS,
   FOOTBALL_MAX_COMBO_ODDS_MILLI,
+  normalizeSport,
+  sportMaxScore,
+  sportUnit,
+  selectionsFor,
   normalizeTeamName,
   normalizeCompetition,
   normalizeSource,
@@ -849,7 +1224,10 @@ module.exports = {
   normalizeStartsAt,
   parseOddsMilli,
   parseTotalsLineMilli,
+  parseHandicapLineMilli,
   emptyOddsMilli,
+  oddsKeyFor,
+  selectionLineMilliFor,
   resolveMarkets,
   normalizeCancelReason,
   resolveMatchFields,
@@ -860,9 +1238,11 @@ module.exports = {
   normalizeBetAmount,
   validateScore,
   footballOutcome,
+  selectionOutcome,
   selectionWins,
   footballPayoutGNF,
   formatLineMilli,
+  formatSignedLineMilli,
   selectionLabel,
   serializeFootballMatch,
   serializeFootballBet,

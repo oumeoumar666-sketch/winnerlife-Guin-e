@@ -28,6 +28,7 @@ const { GameManager } = require('./src/games');
 const { createGamesApi } = require('./src/games_api');
 const { attachRealtime } = require('./src/realtime');
 const { createAiProxy } = require('./src/ai_proxy');
+const { createPaymentsProxy } = require('./src/payments_proxy');
 
 // Délai de grâce après une coupure : une perte de réseau de quelques secondes
 // ne doit pas coûter la partie. Au-delà, le joueur est déclaré forfait.
@@ -53,6 +54,11 @@ async function buildServer(options = {}) {
     aviator: aviatorOptions = {},
     firebase = undefined,
     firebasePublicConfig = undefined,
+    // Proxy vers le service Python d'agrégation de paiements (payments/).
+    // `undefined` = construit depuis PAYMENTS_SERVICE_URL ; `null` = désactivé.
+    payments = undefined,
+    // Jeton protégeant les routes internes appelées par l'agrégateur.
+    paymentsServiceToken = process.env.PAYMENTS_SERVICE_TOKEN ?? null,
     // Origines autorisées pour le web (voir src/cors.js). « * » par défaut.
     corsOrigins = process.env.CORS_ORIGINS ?? '*',
     // Limitation de débit des routes /api. `false` la désactive, un objet
@@ -143,6 +149,17 @@ async function buildServer(options = {}) {
     token: process.env.AI_SERVICE_TOKEN ?? null,
   });
 
+  // Service Python d'agrégation de paiements (dossier payments/) : facultatif.
+  // Sans PAYMENTS_SERVICE_URL (ou sans PAYMENTS_SERVICE_TOKEN), le flux
+  // Mobile Money manuel reste le seul chemin et /api/admin/payments répond 503.
+  const paymentsProxy =
+    payments !== undefined
+      ? payments
+      : createPaymentsProxy({
+          baseUrl: process.env.PAYMENTS_SERVICE_URL,
+          token: process.env.PAYMENTS_SERVICE_TOKEN ?? null,
+        });
+
   const api = createApi({
     store,
     adminToken,
@@ -156,6 +173,8 @@ async function buildServer(options = {}) {
     firebase: firebaseVerifier,
     firebasePublicConfig: firebaseConfig,
     ai: aiProxy,
+    payments: paymentsProxy,
+    paymentsServiceToken,
   });
   app.use('/api', api);
   app.use('/', api);
@@ -310,6 +329,7 @@ async function buildServer(options = {}) {
     email: emailSender,
     smsLoginEnabled: allowSmsLogin,
     firebase: firebaseVerifier,
+    payments: paymentsProxy,
     cors,
     rateLimit: apiRateLimit,
     webRoot,

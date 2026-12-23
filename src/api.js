@@ -4,6 +4,7 @@
 // écritures vivent dans src/store.js. Ce fichier ne fait que traduire
 // requêtes → appels de store → réponses JSON.
 
+const crypto = require('node:crypto');
 const express = require('express');
 const { ApiError } = require('./store');
 const casino = require('./casino');
@@ -59,6 +60,16 @@ function serializeAdminTransaction(transaction) {
     reference: transaction.reference ?? null,
     createdAt: iso(transaction.createdAt),
     settledAt: iso(transaction.settledAt),
+  };
+}
+
+/** Vue interne (service de paiements) : identifiants et montants signés. */
+function serializeInternalTransaction(transaction) {
+  return {
+    ...serializeTransaction(transaction),
+    userId: transaction.userId ?? null,
+    phoneNumber: transaction.phoneNumber ?? null,
+    operator: transaction.operator ?? null,
   };
 }
 
@@ -256,6 +267,13 @@ function createApi({
   // Null quand AI_SERVICE_URL n'est pas configuré : les routes /admin/ai
   // répondent alors 503 ai_disabled.
   ai = null,
+  // Proxy vers le service Python d'agrégation de paiements (payments/).
+  // Null quand PAYMENTS_SERVICE_URL n'est pas configuré : les dépôts et
+  // retraits restent en flux manuel et /admin/payments répond 503.
+  payments = null,
+  // Jeton partagé avec le service Python (PAYMENTS_SERVICE_TOKEN) : protège
+  // les routes internes /internal/payments/... appelées par l'agrégateur.
+  paymentsServiceToken = null,
 }) {
   const router = express.Router();
 
@@ -420,6 +438,10 @@ function createApi({
   router.use(async (req, res, next) => {
     try {
       if (req.path === '/admin' || req.path.startsWith('/admin/')) return next();
+      // Les rappels internes de l'agrégateur de paiements (protégés par leur
+      // propre jeton de service) doivent aboutir même en maintenance, sinon
+      // un dépôt payé pendant la maintenance ne serait jamais crédité.
+      if (req.path.startsWith('/internal/payments/')) return next();
       if (req.method === 'GET' && PUBLIC_DURING_MAINTENANCE.has(req.path)) {
         return next();
       }
@@ -765,6 +787,232 @@ function createApi({
     }
   });
 
+  // --- Agrégateur de paiements : routes internes ---------------------------
+  //
+  // Appelées uniquement par le service Python `payments/` avec le jeton
+  // PAYMENTS_SERVICE_TOKEN (jamais par le navigateur). Le service y demande
+  // la confirmation (dépôt crédité / retrait payé) ou l'annulation d'une
+  // transaction ; le backend reste l'unique autorité du portefeuille.
+
+  const paymentsConfigured = () =>
+    Boolean(payments) && payments.tokenConfigured !== false;
+
+  const requirePaymentsService = (req, res, next) => {
+    if (!paymentsServiceToken) {
+      return res.status(503).json({
+        success: false,
+        error:
+          'Intégration paiements désactivée : PAYMENTS_SERVICE_TOKEN non configuré côté backend.',
+        code: 'payments_service_disabled',
+      });
+    }
+    const provided = String(req.get('authorization') ?? '');
+    const expected = `Bearer ${paymentsServiceToken}`;
+    let allowed = false;
+    if (provided.length === expected.length) {
+      try {
+        allowed = crypto.timingSafeEqual(
+          Buffer.from(provided),
+          Buffer.from(expected),
+        );
+      } catch {
+        allowed = false;
+      }
+    }
+    if (!allowed) {
+      return res.status(401).json({
+        success: false,
+        error: 'Jeton de service paiements invalide ou absent',
+        code: 'unauthorized',
+      });
+    }
+    return next();
+  };
+
+  const validateInternalPayment = (transaction, body) => {
+    const payload = body && typeof body === 'object' ? body : {};
+    const declaredKind =
+      payload.kind === undefined || payload.kind === null
+        ? null
+        : String(payload.kind).trim();
+    if (declaredKind && declaredKind !== transaction.kind) {
+      throw new ApiError(
+        'kind_mismatch',
+        'Le type de transaction ne correspond pas à l’opération demandée',
+        409,
+      );
+    }
+    if (payload.amountGNF !== undefined && payload.amountGNF !== null) {
+      const expected = Math.abs(Number(transaction.amountGNF));
+      const provided = Number(payload.amountGNF);
+      if (!Number.isFinite(provided) || provided !== expected) {
+        throw new ApiError(
+          'amount_mismatch',
+          'Le montant transmis ne correspond pas à la transaction',
+          409,
+        );
+      }
+    }
+    return payload;
+  };
+
+  router.get(
+    '/internal/payments/transactions/:id',
+    requirePaymentsService,
+    async (req, res, next) => {
+      try {
+        const transaction = await store.getTransaction(req.params.id);
+        res.json({
+          success: true,
+          transaction: serializeInternalTransaction(transaction),
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/internal/payments/transactions/:id/confirm',
+    requirePaymentsService,
+    async (req, res, next) => {
+      try {
+        const transaction = await store.getTransaction(req.params.id);
+        const payload = validateInternalPayment(transaction, req.body);
+        res.locals.audit = {
+          action: 'transaction.auto_confirm',
+          targetType: 'transaction',
+          targetId: transaction.id,
+          actor: 'Agrégateur de paiements',
+          details: {
+            intentId: payload.intentId ?? null,
+            reference: payload.reference ?? null,
+            providerRef: payload.providerRef ?? null,
+          },
+        };
+        if (transaction.status === 'completed') {
+          const balanceGNF = await store.getWallet(transaction.userId);
+          await recordAudit(req, res, {
+            details: {
+              ...res.locals.audit.details,
+              duplicated: true,
+              kind: transaction.kind,
+              amountGNF: transaction.amountGNF,
+              status: transaction.status,
+              newBalanceGNF: balanceGNF,
+            },
+          });
+          return res.json({
+            success: true,
+            duplicated: true,
+            transaction: serializeInternalTransaction(transaction),
+            newBalanceGNF: balanceGNF,
+          });
+        }
+        if (transaction.status !== 'pending') {
+          throw new ApiError(
+            'invalid_state',
+            'Cette transaction a déjà été annulée',
+            409,
+          );
+        }
+        const result = await store.confirmTransaction(transaction.id);
+        const balanceGNF =
+          result.balanceGNF ?? (await store.getWallet(transaction.userId));
+        await recordAudit(req, res, {
+          details: {
+            ...res.locals.audit.details,
+            duplicated: false,
+            kind: result.transaction.kind,
+            amountGNF: result.transaction.amountGNF,
+            status: result.transaction.status,
+            newBalanceGNF: balanceGNF,
+          },
+        });
+        return res.json({
+          success: true,
+          duplicated: false,
+          transaction: serializeInternalTransaction(result.transaction),
+          newBalanceGNF: balanceGNF,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/internal/payments/transactions/:id/cancel',
+    requirePaymentsService,
+    async (req, res, next) => {
+      try {
+        const transaction = await store.getTransaction(req.params.id);
+        const payload = validateInternalPayment(transaction, req.body);
+        const reason =
+          String(payload.reason ?? '').trim().slice(0, 300) || null;
+        res.locals.audit = {
+          action: 'transaction.auto_cancel',
+          targetType: 'transaction',
+          targetId: transaction.id,
+          actor: 'Agrégateur de paiements',
+          details: {
+            intentId: payload.intentId ?? null,
+            reference: payload.reference ?? null,
+            providerRef: payload.providerRef ?? null,
+            reason,
+          },
+        };
+        if (transaction.status === 'cancelled') {
+          const balanceGNF = await store.getWallet(transaction.userId);
+          await recordAudit(req, res, {
+            details: {
+              ...res.locals.audit.details,
+              duplicated: true,
+              kind: transaction.kind,
+              amountGNF: transaction.amountGNF,
+              status: transaction.status,
+              newBalanceGNF: balanceGNF,
+            },
+          });
+          return res.json({
+            success: true,
+            duplicated: true,
+            transaction: serializeInternalTransaction(transaction),
+            newBalanceGNF: balanceGNF,
+          });
+        }
+        if (transaction.status !== 'pending') {
+          throw new ApiError(
+            'invalid_state',
+            'Cette transaction a déjà été confirmée',
+            409,
+          );
+        }
+        const result = await store.cancelTransaction(transaction.id);
+        const balanceGNF =
+          result.balanceGNF ?? (await store.getWallet(transaction.userId));
+        await recordAudit(req, res, {
+          details: {
+            ...res.locals.audit.details,
+            duplicated: false,
+            kind: result.transaction.kind,
+            amountGNF: result.transaction.amountGNF,
+            status: result.transaction.status,
+            newBalanceGNF: balanceGNF,
+          },
+        });
+        return res.json({
+          success: true,
+          duplicated: false,
+          transaction: serializeInternalTransaction(result.transaction),
+          newBalanceGNF: balanceGNF,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
   // --- Paiements Mobile Money ---------------------------------------------
 
   // Configuration publique : numéros marchands et disponibilité du code
@@ -798,6 +1046,228 @@ function createApi({
     },
   );
 
+  const walletBalance = async (userId) => {
+    try {
+      return await store.getWallet(userId);
+    } catch {
+      return null;
+    }
+  };
+
+  const refreshWalletTransaction = async (transactionId) => {
+    try {
+      return await store.getTransaction(transactionId);
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Réponse d'un dépôt : flux automatique via l'agrégateur quand il est
+   * configuré et que la passerelle accepte l'intention ; sinon repli sur les
+   * instructions Mobile Money manuelles (code USSD + référence).
+   */
+  const buildDepositResponse = async (req, transaction, duplicated) => {
+    const manualMessage = duplicated
+      ? 'Ce dépôt a déjà été enregistré'
+      : 'Dépôt enregistré : effectuez le transfert Mobile Money puis indiquez l’identifiant de la transaction';
+    const response = {
+      success: true,
+      status: transaction.status,
+      transactionId: transaction.id,
+      reference: transaction.reference ?? null,
+      newBalanceGNF: await walletBalance(req.user.id),
+      duplicated,
+      automatic: false,
+      paymentStatus: 'manual',
+      paymentUrl: null,
+      paymentIntentId: null,
+      paymentReference: null,
+      paymentProvider: null,
+      paymentExpiresAt: null,
+      paymentInstructions: [],
+      paymentError: null,
+      payment: depositInstructions({
+        operator: transaction.operator,
+        amountGNF: transaction.amountGNF,
+      }),
+      message: manualMessage,
+    };
+    if (transaction.status !== 'pending' || !paymentsConfigured()) {
+      return response;
+    }
+    let result;
+    try {
+      result = await payments.createDeposit({
+        transactionId: transaction.id,
+        userId: req.user.id,
+        amountGNF: Math.abs(Number(transaction.amountGNF)),
+        currency: 'GNF',
+        phoneNumber: transaction.phoneNumber ?? undefined,
+        operator: transaction.operator ?? undefined,
+      });
+    } catch (error) {
+      if (!(error instanceof ApiError)) {
+        console.error(
+          '[payments] initiation dépôt automatique impossible :',
+          error?.message ?? error,
+        );
+      }
+      return {
+        ...response,
+        paymentFallbackReason:
+          error instanceof ApiError ? error.code : 'payments_error',
+      };
+    }
+    const intent = result?.intent ?? null;
+    if (!intent) {
+      return { ...response, paymentFallbackReason: 'invalid_response' };
+    }
+    if (
+      !['pending', 'processing', 'succeeded', 'manual_review'].includes(
+        intent.status,
+      )
+    ) {
+      return {
+        ...response,
+        paymentStatus: intent.status ?? 'failed',
+        paymentIntentId: intent.id ?? null,
+        paymentReference: intent.reference ?? null,
+        paymentError:
+          intent.failureMessage ?? 'Le paiement automatique n’a pas pu être initié.',
+        paymentFallbackReason: intent.failureCode ?? 'provider_failed',
+      };
+    }
+    const current = (await refreshWalletTransaction(transaction.id)) ?? transaction;
+    const balance = await walletBalance(req.user.id);
+    const messages = {
+      succeeded: 'Dépôt crédité automatiquement sur votre portefeuille',
+      processing: 'Paiement en cours de traitement par l’opérateur',
+      manual_review:
+        intent.failureMessage ?? 'Paiement en cours de vérification manuelle',
+      pending: result?.duplicated
+        ? 'Ce dépôt est déjà en attente de paiement : ouvrez la page de paiement pour finaliser'
+        : 'Dépôt automatique créé : ouvrez la page de paiement pour confirmer le débit Mobile Money',
+    };
+    return {
+      ...response,
+      status: current.status,
+      newBalanceGNF: balance,
+      automatic: true,
+      paymentStatus: intent.status,
+      paymentUrl: intent.paymentUrl ?? null,
+      paymentIntentId: intent.id ?? null,
+      paymentReference: intent.reference ?? null,
+      paymentProvider: intent.provider ?? null,
+      paymentExpiresAt: intent.expiresAt ?? null,
+      paymentInstructions: Array.isArray(intent.instructions)
+        ? intent.instructions
+        : [],
+      paymentError: intent.failureMessage ?? null,
+      message: messages[intent.status] ?? messages.pending,
+    };
+  };
+
+  /**
+   * Réponse d'un retrait : les fonds sont déjà retenus par createWithdrawal.
+   * En automatique, la passerelle verse le montant ou annule (le backend
+   * recrédite alors le joueur via la route interne de cancel).
+   */
+  const buildWithdrawalResponse = async (req, transaction, duplicated) => {
+    const response = {
+      success: true,
+      status: transaction.status,
+      transactionId: transaction.id,
+      newBalanceGNF: await walletBalance(req.user.id),
+      duplicated,
+      automatic: false,
+      paymentStatus: 'manual',
+      paymentIntentId: null,
+      paymentReference: null,
+      paymentProvider: null,
+      paymentInstructions: [],
+      paymentError: null,
+      message: duplicated
+        ? 'Ce retrait a déjà été enregistré'
+        : 'Retrait en cours de traitement',
+    };
+    if (transaction.status !== 'pending' || !paymentsConfigured()) {
+      return response;
+    }
+    let result;
+    try {
+      result = await payments.createWithdrawal({
+        transactionId: transaction.id,
+        userId: req.user.id,
+        amountGNF: Math.abs(Number(transaction.amountGNF)),
+        currency: 'GNF',
+        phoneNumber: transaction.phoneNumber ?? undefined,
+      });
+    } catch (error) {
+      if (!(error instanceof ApiError)) {
+        console.error(
+          '[payments] initiation retrait automatique impossible :',
+          error?.message ?? error,
+        );
+      }
+      return {
+        ...response,
+        paymentFallbackReason:
+          error instanceof ApiError ? error.code : 'payments_error',
+      };
+    }
+    const intent = result?.intent ?? null;
+    if (!intent) {
+      return { ...response, paymentFallbackReason: 'invalid_response' };
+    }
+    const current = (await refreshWalletTransaction(transaction.id)) ?? transaction;
+    const balance = await walletBalance(req.user.id);
+    const automatic = ['pending', 'processing', 'succeeded', 'manual_review'].includes(
+      intent.status,
+    );
+    if (!automatic) {
+      const refunded = current.status === 'cancelled';
+      return {
+        ...response,
+        status: current.status,
+        newBalanceGNF: balance,
+        automatic: true,
+        paymentStatus: intent.status ?? 'failed',
+        paymentIntentId: intent.id ?? null,
+        paymentReference: intent.reference ?? null,
+        paymentProvider: intent.provider ?? null,
+        paymentError: intent.failureMessage ?? 'Retrait refusé par l’opérateur',
+        message: refunded
+          ? 'Retrait refusé par l’opérateur : le montant a été recrédité sur votre portefeuille'
+          : 'Retrait refusé par l’opérateur',
+      };
+    }
+    const messages = {
+      succeeded: 'Retrait payé automatiquement par l’opérateur',
+      processing:
+        'Retrait transmis automatiquement à l’opérateur : traitement en cours',
+      pending:
+        'Retrait transmis automatiquement à l’opérateur : traitement en cours',
+      manual_review:
+        intent.failureMessage ?? 'Retrait en cours de vérification manuelle',
+    };
+    return {
+      ...response,
+      status: current.status,
+      newBalanceGNF: balance,
+      automatic: true,
+      paymentStatus: intent.status,
+      paymentIntentId: intent.id ?? null,
+      paymentReference: intent.reference ?? null,
+      paymentProvider: intent.provider ?? null,
+      paymentInstructions: Array.isArray(intent.instructions)
+        ? intent.instructions
+        : [],
+      paymentError: intent.failureMessage ?? null,
+      message: messages[intent.status] ?? messages.processing,
+    };
+  };
+
   router.post('/wallet/deposit', requireAuth, async (req, res, next) => {
     try {
       const amount = Number(req.body?.amountGNF);
@@ -808,21 +1278,9 @@ function createApi({
         phoneNumber: req.body?.phoneNumber,
         idempotencyKey: idempotencyKeyOf(req),
       });
-      res.json({
-        success: true,
-        status: result.transaction.status,
-        transactionId: result.transaction.id,
-        reference: result.transaction.reference ?? null,
-        newBalanceGNF: result.balanceGNF,
-        duplicated: result.duplicated,
-        payment: depositInstructions({
-          operator: result.transaction.operator,
-          amountGNF: result.transaction.amountGNF,
-        }),
-        message: result.duplicated
-          ? 'Ce dépôt a déjà été enregistré'
-          : 'Dépôt enregistré : effectuez le transfert Mobile Money puis indiquez l’identifiant de la transaction',
-      });
+      res.json(
+        await buildDepositResponse(req, result.transaction, result.duplicated),
+      );
     } catch (error) {
       next(error);
     }
@@ -856,16 +1314,13 @@ function createApi({
         phoneNumber: req.body?.phoneNumber,
         idempotencyKey: idempotencyKeyOf(req),
       });
-      res.json({
-        success: true,
-        status: result.transaction.status,
-        transactionId: result.transaction.id,
-        newBalanceGNF: result.balanceGNF,
-        duplicated: result.duplicated,
-        message: result.duplicated
-          ? 'Ce retrait a déjà été enregistré'
-          : 'Retrait en cours de traitement',
-      });
+      res.json(
+        await buildWithdrawalResponse(
+          req,
+          result.transaction,
+          result.duplicated,
+        ),
+      );
     } catch (error) {
       next(error);
     }
@@ -1130,6 +1585,7 @@ function createApi({
       const matches = await store.listFootballMatches({
         status: req.query.status ?? null,
         limit: req.query.limit,
+        sport: req.query.sport ?? null,
       });
       res.json({
         success: true,
@@ -1677,6 +2133,7 @@ function createApi({
       const matches = await store.listFootballMatches({
         status: req.query.status ?? 'all',
         limit: req.query.limit,
+        sport: req.query.sport ?? null,
       });
       res.json({
         success: true,
@@ -1703,6 +2160,7 @@ function createApi({
           details: {
             source: result.match.source,
             externalId: result.match.externalId,
+            sport: result.match.sport,
             created: result.created,
             homeTeam: result.match.homeTeam,
             awayTeam: result.match.awayTeam,
@@ -1741,6 +2199,7 @@ function createApi({
         await recordAudit(req, res, {
           statusCode: 201,
           details: {
+            sport: match.sport,
             homeTeam: match.homeTeam,
             awayTeam: match.awayTeam,
             startsAt: iso(match.startsAt),
@@ -1748,6 +2207,8 @@ function createApi({
               matchResult: match.markets.matchResult,
               doubleChance: match.markets.doubleChance,
               totals: match.markets.totals,
+              handicap: match.markets.handicap,
+              drawNoBet: match.markets.drawNoBet,
             },
           },
         });
@@ -1861,6 +2322,9 @@ function createApi({
             settledBets: result.settledBets,
             wonBets: result.wonBets,
             lostBets: result.lostBets,
+            refundedBets: result.refundedBets ?? 0,
+            refundedGNF: result.refundedGNF ?? 0,
+            voidedComboLegs: result.voidedComboLegs ?? 0,
             totalPaidGNF: result.totalPayoutGNF,
             duplicated: result.duplicated,
           },
@@ -1871,6 +2335,9 @@ function createApi({
           settledBets: result.settledBets,
           wonBets: result.wonBets,
           lostBets: result.lostBets,
+          refundedBets: result.refundedBets ?? 0,
+          refundedGNF: result.refundedGNF ?? 0,
+          voidedComboLegs: result.voidedComboLegs ?? 0,
           totalPaidGNF: result.totalPayoutGNF,
           duplicated: result.duplicated,
           message: result.duplicated
@@ -2086,6 +2553,169 @@ function createApi({
         const result = await ai.run();
         await recordAudit(req, res, {
           details: { started: Boolean(result.started) },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  // --- Administration : agrégateur de paiements (service Python) ----------
+  //
+  // Les routes /api/admin/payments/... relaient vers le service Python
+  // (PAYMENTS_SERVICE_URL) avec le jeton PAYMENTS_SERVICE_TOKEN. Le jeton
+  // administrateur de Gestion reste le seul exposé au navigateur ; chaque
+  // action (rapprochement, renvoi de rappel, simulation sandbox) est inscrite
+  // au journal d'audit.
+
+  const paymentsDisabled = (res) =>
+    res.status(503).json({
+      success: false,
+      error:
+        payments && payments.tokenConfigured === false
+          ? 'Service d’agrégation de paiements non configuré : PAYMENTS_SERVICE_TOKEN manquant côté backend.'
+          : 'Service d’agrégation de paiements non configuré (PAYMENTS_SERVICE_URL absent côté backend).',
+      code: 'payments_disabled',
+    });
+
+  const requirePayments = (req, res, next) => {
+    if (!paymentsConfigured()) return paymentsDisabled(res);
+    return next();
+  };
+
+  router.get('/admin/payments/status', requireAdmin, requirePayments, async (req, res, next) => {
+    try {
+      res.json(await payments.status());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/payments/intents', requireAdmin, requirePayments, async (req, res, next) => {
+    try {
+      res.json(
+        await payments.listIntents({
+          kind: req.query.kind || null,
+          status: req.query.status || null,
+          callbackStatus: req.query.callbackStatus || null,
+          limit: req.query.limit || null,
+          offset: req.query.offset || null,
+        }),
+      );
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/payments/intents/:id', requireAdmin, requirePayments, async (req, res, next) => {
+    try {
+      res.json(await payments.getIntent(req.params.id));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/admin/payments/reconciliation', requireAdmin, requirePayments, async (req, res, next) => {
+    try {
+      res.json(await payments.reconciliationRuns({ limit: req.query.limit || null }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post(
+    '/admin/payments/reconcile',
+    requireAdmin,
+    requirePayments,
+    auditAdmin('payments.reconcile.run', 'payments_service', {
+      targetId: () => 'all',
+    }),
+    async (req, res, next) => {
+      try {
+        const result = await payments.reconcileAll();
+        const run = result?.run ?? {};
+        await recordAudit(req, res, {
+          details: {
+            runId: run.id ?? null,
+            checked: Number(run.checked) || 0,
+            updated: Number(run.updated) || 0,
+            manualReview: Number(run.manualReview) || 0,
+            errors: Number(run.errors) || 0,
+          },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/payments/intents/:id/reconcile',
+    requireAdmin,
+    requirePayments,
+    auditAdmin('payments.intent.reconcile', 'payment_intent'),
+    async (req, res, next) => {
+      try {
+        const result = await payments.reconcileIntent(req.params.id);
+        const intent = result?.intent ?? null;
+        await recordAudit(req, res, {
+          details: {
+            reference: intent?.reference ?? null,
+            transactionId: intent?.transactionId ?? null,
+            status: intent?.status ?? null,
+            callbackStatus: intent?.callbackStatus ?? null,
+          },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/payments/intents/:id/callback',
+    requireAdmin,
+    requirePayments,
+    auditAdmin('payments.callback.resend', 'payment_intent'),
+    async (req, res, next) => {
+      try {
+        const result = await payments.resendCallback(req.params.id);
+        const intent = result?.intent ?? null;
+        await recordAudit(req, res, {
+          details: {
+            reference: intent?.reference ?? null,
+            status: intent?.status ?? null,
+            callbackStatus: intent?.callbackStatus ?? null,
+            callbackAttempts: Number(intent?.callbackAttempts) || 0,
+            callbackLastError: intent?.callbackLastError ?? null,
+          },
+        });
+        res.json(result);
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
+
+  router.post(
+    '/admin/payments/intents/:id/simulate',
+    requireAdmin,
+    requirePayments,
+    auditAdmin('payments.intent.simulate', 'payment_intent'),
+    async (req, res, next) => {
+      try {
+        const outcome = String(req.body?.outcome ?? '').trim().toLowerCase();
+        const result = await payments.simulateIntent(req.params.id, outcome);
+        await recordAudit(req, res, {
+          details: {
+            outcome,
+            result: result?.result ?? null,
+            reference: result?.intent?.reference ?? null,
+            status: result?.intent?.status ?? null,
+          },
         });
         res.json(result);
       } catch (error) {

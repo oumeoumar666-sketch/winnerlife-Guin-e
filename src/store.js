@@ -1011,6 +1011,14 @@ class MemoryStore {
       });
   }
 
+  async getTransaction(transactionId) {
+    const transaction = this.transactions.get(transactionId);
+    if (!transaction) {
+      throw new ApiError('transaction_not_found', 'Opération inconnue', 404);
+    }
+    return transaction;
+  }
+
   async getAdminStats() {
     let totalDepositsGNF = 0;
     let totalWithdrawalsGNF = 0;
@@ -2374,6 +2382,8 @@ class MemoryStore {
   _footballSettlementSummary(match) {
     let wonBets = 0;
     let lostBets = 0;
+    let refundedBets = 0;
+    let refundedGNF = 0;
     let totalPayoutGNF = 0;
     for (const bet of this.footballBets.values()) {
       if (bet.matchId !== match.id) continue;
@@ -2382,6 +2392,9 @@ class MemoryStore {
         totalPayoutGNF += bet.payoutGNF;
       } else if (bet.status === 'lost') {
         lostBets += 1;
+      } else if (bet.status === 'refunded') {
+        refundedBets += 1;
+        refundedGNF += bet.payoutGNF ?? bet.stakeGNF;
       }
     }
     for (const combo of this.footballComboBets.values()) {
@@ -2391,6 +2404,19 @@ class MemoryStore {
         totalPayoutGNF += combo.payoutGNF;
       } else if (combo.status === 'lost') {
         lostBets += 1;
+      } else if (combo.status === 'refunded') {
+        refundedBets += 1;
+        refundedGNF += combo.payoutGNF ?? combo.stakeGNF;
+      }
+    }
+    let voidedComboLegs = 0;
+    for (const combo of this.footballComboBets.values()) {
+      if (
+        combo.legs.some(
+          (leg) => leg.matchId === match.id && leg.status === 'void',
+        )
+      ) {
+        voidedComboLegs += 1;
       }
     }
     return {
@@ -2398,6 +2424,9 @@ class MemoryStore {
       settledBets: wonBets + lostBets,
       wonBets,
       lostBets,
+      refundedBets,
+      refundedGNF,
+      voidedComboLegs,
       totalPayoutGNF,
     };
   }
@@ -2458,10 +2487,28 @@ class MemoryStore {
     }
     const existing = this._findFootballMatchByExternal(source, externalId);
     const now = new Date(this.clock());
+    if (
+      existing &&
+      input.sport !== undefined &&
+      input.sport !== null &&
+      football.normalizeSport(input.sport) !==
+        football.normalizeSport(existing.sport)
+    ) {
+      throw new ApiError(
+        'invalid_sport',
+        'Le sport d’un match ne peut pas être modifié',
+      );
+    }
+    const liveSport = football.normalizeSport(
+      input.sport ?? existing?.sport ?? 'football',
+    );
     const live =
       input.live === undefined || input.live === null
         ? null
-        : football.normalizeLiveState(input.live, { now: this.clock() });
+        : football.normalizeLiveState(input.live, {
+            now: this.clock(),
+            sport: liveSport,
+          });
     if (existing) {
       if (existing.status === 'open') {
         const fields = football.resolveMatchFields(input, {
@@ -2529,7 +2576,10 @@ class MemoryStore {
       throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
     }
     const now = new Date(this.clock());
-    const live = football.normalizeLiveState(input, { now: this.clock() });
+    const live = football.normalizeLiveState(input, {
+      now: this.clock(),
+      sport: match.sport,
+    });
     match.status = 'live';
     match.closedAt = match.closedAt ?? now;
     match.live = live;
@@ -2562,7 +2612,7 @@ class MemoryStore {
     );
   }
 
-  async listFootballMatches({ status = null, limit = 50 } = {}) {
+  async listFootballMatches({ status = null, limit = 50, sport = null } = {}) {
     const filter = status && status !== 'all' ? String(status) : null;
     if (
       filter &&
@@ -2572,7 +2622,15 @@ class MemoryStore {
     ) {
       throw new ApiError('invalid_status', 'Filtre de statut inconnu');
     }
+    const sportFilter =
+      sport && sport !== 'all' ? football.normalizeSport(sport) : null;
     const matches = [...this.footballMatches.values()].filter((match) => {
+      if (
+        sportFilter &&
+        football.normalizeSport(match.sport) !== sportFilter
+      ) {
+        return false;
+      }
       if (filter === 'upcoming') {
         return match.status === 'open' || match.status === 'closed';
       }
@@ -2648,11 +2706,14 @@ class MemoryStore {
         409,
       );
     }
-    const normalized = football.normalizeBetSelection(market, selection);
+    const normalized = football.normalizeBetSelection(market, selection, {
+      sport: match.sport,
+    });
     const marketCode = normalized.market;
     const selectionCode = normalized.selection;
+    const oddsKey = football.oddsKeyFor(marketCode, selectionCode);
     const oddsMilli = match.markets[marketCode]
-      ? match.markets.oddsMilli[selectionCode]
+      ? match.markets.oddsMilli[oddsKey]
       : null;
     if (oddsMilli == null) {
       throw new ApiError(
@@ -2684,8 +2745,11 @@ class MemoryStore {
     };
     this.transactions.set(transaction.id, transaction);
 
-    const lineMilli =
-      marketCode === 'totals' ? match.markets.totalsLineMilli : null;
+    const lineMilli = football.selectionLineMilliFor(
+      match.markets,
+      marketCode,
+      selectionCode,
+    );
     const bet = {
       id: newId('fbbet'),
       matchId: match.id,
@@ -2756,8 +2820,12 @@ class MemoryStore {
           409,
         );
       }
-      const oddsMilli = match.markets[item.market]
-        ? match.markets.oddsMilli[item.selection]
+      const checked = football.normalizeBetSelection(item.market, item.selection, {
+        sport: match.sport,
+      });
+      const oddsKey = football.oddsKeyFor(checked.market, checked.selection);
+      const oddsMilli = match.markets[checked.market]
+        ? match.markets.oddsMilli[oddsKey]
         : null;
       if (oddsMilli == null) {
         throw new ApiError(
@@ -2765,15 +2833,22 @@ class MemoryStore {
           'Ce marché n’est pas proposé pour ce match',
         );
       }
-      const lineMilli =
-        item.market === 'totals' ? match.markets.totalsLineMilli : null;
+      const lineMilli = football.selectionLineMilliFor(
+        match.markets,
+        checked.market,
+        checked.selection,
+      );
       legs.push({
         matchId: match.id,
         position,
-        market: item.market,
-        selection: item.selection,
+        market: checked.market,
+        selection: checked.selection,
         selectionLabel: football.selectionLabel(
-          { market: item.market, selection: item.selection, lineMilli },
+          {
+            market: checked.market,
+            selection: checked.selection,
+            lineMilli,
+          },
           match,
         ),
         oddsMilli,
@@ -2893,7 +2968,9 @@ class MemoryStore {
     if (match.status === 'cancelled') {
       throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
     }
-    const score = football.validateScore(homeGoals, awayGoals);
+    const score = football.validateScore(homeGoals, awayGoals, {
+      sport: match.sport,
+    });
     if (match.status === 'settled') {
       if (
         match.score &&
@@ -2911,10 +2988,13 @@ class MemoryStore {
     const now = new Date(this.clock());
     let wonBets = 0;
     let lostBets = 0;
+    let refundedBets = 0;
+    let refundedGNF = 0;
     let totalPayoutGNF = 0;
     for (const bet of this.footballBets.values()) {
       if (bet.matchId !== matchId || bet.status !== 'pending') continue;
-      if (football.selectionWins(bet, score)) {
+      const outcome = football.selectionOutcome(bet, score);
+      if (outcome === 'won') {
         const payout = football.footballPayoutGNF(bet.stakeGNF, bet.oddsMilli);
         const balance = this.wallets.get(bet.userId) ?? 0;
         const balanceAfterGNF = balance + payout;
@@ -2941,6 +3021,34 @@ class MemoryStore {
         bet.settledAt = now;
         wonBets += 1;
         totalPayoutGNF += payout;
+      } else if (outcome === 'void') {
+        // Push (handicap ou total sur la ligne) ou nul sur un pari remis à
+        // zéro : la mise est remboursée, le pari est clos en « refunded ».
+        const balance = this.wallets.get(bet.userId) ?? 0;
+        const balanceAfterGNF = balance + bet.stakeGNF;
+        this.wallets.set(bet.userId, balanceAfterGNF);
+        const transaction = {
+          id: newId('tx'),
+          userId: bet.userId,
+          kind: 'football_bet',
+          amountGNF: bet.stakeGNF,
+          status: 'completed',
+          operator: null,
+          phoneNumber: null,
+          reference: 'football',
+          idempotencyKey: `${bet.id}:refund`,
+          createdAt: now,
+          settledAt: now,
+        };
+        this.transactions.set(transaction.id, transaction);
+        bet.status = 'refunded';
+        bet.payoutGNF = bet.stakeGNF;
+        bet.netGNF = 0;
+        bet.balanceAfterGNF = balanceAfterGNF;
+        bet.payoutTransactionId = transaction.id;
+        bet.settledAt = now;
+        refundedBets += 1;
+        refundedGNF += bet.stakeGNF;
       } else {
         bet.status = 'lost';
         bet.payoutGNF = 0;
@@ -2952,7 +3060,7 @@ class MemoryStore {
     for (const combo of this.footballComboBets.values()) {
       const leg = combo.legs.find((entry) => entry.matchId === matchId);
       if (!leg || leg.status !== 'pending') continue;
-      leg.status = football.selectionWins(leg, score) ? 'won' : 'lost';
+      leg.status = football.selectionOutcome(leg, score);
       leg.settledAt = now;
       if (combo.status !== 'pending') continue;
       const result = this._finalizeFootballCombo(combo, now, matchId);
@@ -2962,6 +3070,19 @@ class MemoryStore {
       } else if (result.outcome === 'won') {
         wonBets += 1;
         totalPayoutGNF += result.payoutGNF;
+      } else if (result.outcome === 'refunded') {
+        refundedBets += 1;
+        refundedGNF += result.payoutGNF;
+      }
+    }
+    let voidedComboLegs = 0;
+    for (const combo of this.footballComboBets.values()) {
+      if (
+        combo.legs.some(
+          (leg) => leg.matchId === matchId && leg.status === 'void',
+        )
+      ) {
+        voidedComboLegs += 1;
       }
     }
     match.status = 'settled';
@@ -2973,6 +3094,9 @@ class MemoryStore {
       settledBets: wonBets + lostBets,
       wonBets,
       lostBets,
+      refundedBets,
+      refundedGNF,
+      voidedComboLegs,
       totalPayoutGNF,
       duplicated: false,
     };
@@ -4612,6 +4736,17 @@ class PostgresStore {
     return this._settle(transactionId, 'cancel');
   }
 
+  async getTransaction(transactionId) {
+    const result = await this.pool.query(
+      'select * from transactions where id = $1',
+      [transactionId],
+    );
+    if (!result.rowCount) {
+      throw new ApiError('transaction_not_found', 'Opération inconnue', 404);
+    }
+    return this._mapTransaction(result.rows[0]);
+  }
+
   /** Archive une partie terminée (upsert : rejouer l'archive est sans effet). */
   async recordGame(state) {
     const toTimestamp = (ms) => (Number.isFinite(ms) ? new Date(ms) : null);
@@ -5471,6 +5606,7 @@ class PostgresStore {
   _mapFootballMatch(row) {
     return {
       id: row.id,
+      sport: row.sport ?? 'football',
       homeTeam: row.home_team,
       awayTeam: row.away_team,
       competition: row.competition ?? null,
@@ -5483,7 +5619,13 @@ class PostgresStore {
         matchResult: Boolean(row.match_result_enabled),
         doubleChance: Boolean(row.double_chance_enabled),
         totals: Boolean(row.totals_enabled),
+        handicap: Boolean(row.handicap_enabled),
+        drawNoBet: Boolean(row.draw_no_bet_enabled),
         totalsLineMilli: Number(row.totals_line_milli),
+        handicapLineMilli:
+          row.handicap_line_milli == null
+            ? null
+            : Number(row.handicap_line_milli),
         oddsMilli: {
           home: row.home_odds_milli == null ? null : Number(row.home_odds_milli),
           draw: row.draw_odds_milli == null ? null : Number(row.draw_odds_milli),
@@ -5503,6 +5645,22 @@ class PostgresStore {
           over: row.over_odds_milli == null ? null : Number(row.over_odds_milli),
           under:
             row.under_odds_milli == null ? null : Number(row.under_odds_milli),
+          handicapHome:
+            row.handicap_home_odds_milli == null
+              ? null
+              : Number(row.handicap_home_odds_milli),
+          handicapAway:
+            row.handicap_away_odds_milli == null
+              ? null
+              : Number(row.handicap_away_odds_milli),
+          drawNoBetHome:
+            row.draw_no_bet_home_odds_milli == null
+              ? null
+              : Number(row.draw_no_bet_home_odds_milli),
+          drawNoBetAway:
+            row.draw_no_bet_away_odds_milli == null
+              ? null
+              : Number(row.draw_no_bet_away_odds_milli),
         },
       },
       score:
@@ -5656,16 +5814,20 @@ class PostgresStore {
     const odds = fields.markets.oddsMilli;
     const result = await this.pool.query(
       `insert into football_matches
-         (id, home_team, away_team, competition, starts_at, status,
+         (id, sport, home_team, away_team, competition, starts_at, status,
           match_result_enabled, double_chance_enabled, totals_enabled,
-          totals_line_milli, home_odds_milli, draw_odds_milli, away_odds_milli,
-          home_or_draw_odds_milli, home_or_away_odds_milli,
-          draw_or_away_odds_milli, over_odds_milli, under_odds_milli)
-       values ($1, $2, $3, $4, $5, 'open', $6, $7, $8, $9,
-               $10, $11, $12, $13, $14, $15, $16, $17)
+          handicap_enabled, draw_no_bet_enabled, totals_line_milli,
+          handicap_line_milli, home_odds_milli, draw_odds_milli,
+          away_odds_milli, home_or_draw_odds_milli, home_or_away_odds_milli,
+          draw_or_away_odds_milli, over_odds_milli, under_odds_milli,
+          handicap_home_odds_milli, handicap_away_odds_milli,
+          draw_no_bet_home_odds_milli, draw_no_bet_away_odds_milli)
+       values ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, $11, $12, $13,
+               $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
        returning *`,
       [
         newId('match'),
+        fields.sport,
         fields.homeTeam,
         fields.awayTeam,
         fields.competition,
@@ -5673,7 +5835,10 @@ class PostgresStore {
         fields.markets.matchResult,
         fields.markets.doubleChance,
         fields.markets.totals,
+        fields.markets.handicap,
+        fields.markets.drawNoBet,
         fields.markets.totalsLineMilli,
+        fields.markets.handicapLineMilli ?? null,
         odds.home,
         odds.draw,
         odds.away,
@@ -5682,6 +5847,10 @@ class PostgresStore {
         odds.drawOrAway,
         odds.over,
         odds.under,
+        odds.handicapHome,
+        odds.handicapAway,
+        odds.drawNoBetHome,
+        odds.drawNoBetAway,
       ],
     );
     return this._mapFootballMatch(result.rows[0]);
@@ -5716,10 +5885,31 @@ class PostgresStore {
         [source, externalId],
       );
       const now = new Date(Date.now());
+      const existingSport = found.rowCount
+        ? found.rows[0].sport ?? 'football'
+        : null;
+      if (
+        found.rowCount &&
+        input.sport !== undefined &&
+        input.sport !== null &&
+        football.normalizeSport(input.sport) !==
+          football.normalizeSport(existingSport)
+      ) {
+        throw new ApiError(
+          'invalid_sport',
+          'Le sport d’un match ne peut pas être modifié',
+        );
+      }
+      const liveSport = football.normalizeSport(
+        input.sport ?? existingSport ?? 'football',
+      );
       const live =
         input.live === undefined || input.live === null
           ? null
-          : football.normalizeLiveState(input.live, { now: Date.now() });
+          : football.normalizeLiveState(input.live, {
+              now: Date.now(),
+              sport: liveSport,
+            });
       if (found.rowCount) {
         let row = found.rows[0];
         if (row.status === 'open') {
@@ -5740,15 +5930,22 @@ class PostgresStore {
                     match_result_enabled = $6,
                     double_chance_enabled = $7,
                     totals_enabled = $8,
-                    totals_line_milli = $9,
-                    home_odds_milli = $10,
-                    draw_odds_milli = $11,
-                    away_odds_milli = $12,
-                    home_or_draw_odds_milli = $13,
-                    home_or_away_odds_milli = $14,
-                    draw_or_away_odds_milli = $15,
-                    over_odds_milli = $16,
-                    under_odds_milli = $17,
+                    handicap_enabled = $9,
+                    draw_no_bet_enabled = $10,
+                    totals_line_milli = $11,
+                    handicap_line_milli = $12,
+                    home_odds_milli = $13,
+                    draw_odds_milli = $14,
+                    away_odds_milli = $15,
+                    home_or_draw_odds_milli = $16,
+                    home_or_away_odds_milli = $17,
+                    draw_or_away_odds_milli = $18,
+                    over_odds_milli = $19,
+                    under_odds_milli = $20,
+                    handicap_home_odds_milli = $21,
+                    handicap_away_odds_milli = $22,
+                    draw_no_bet_home_odds_milli = $23,
+                    draw_no_bet_away_odds_milli = $24,
                     updated_at = now()
               where id = $1
               returning *`,
@@ -5761,7 +5958,10 @@ class PostgresStore {
               fields.markets.matchResult,
               fields.markets.doubleChance,
               fields.markets.totals,
+              fields.markets.handicap,
+              fields.markets.drawNoBet,
               fields.markets.totalsLineMilli,
+              fields.markets.handicapLineMilli ?? null,
               odds.home,
               odds.draw,
               odds.away,
@@ -5770,6 +5970,10 @@ class PostgresStore {
               odds.drawOrAway,
               odds.over,
               odds.under,
+              odds.handicapHome,
+              odds.handicapAway,
+              odds.drawNoBetHome,
+              odds.drawNoBetAway,
             ],
           );
           row = updated.rows[0];
@@ -5823,19 +6027,24 @@ class PostgresStore {
       const id = newId('match');
       const inserted = await client.query(
         `insert into football_matches
-           (id, home_team, away_team, competition, starts_at, status,
+           (id, sport, home_team, away_team, competition, starts_at, status,
             match_result_enabled, double_chance_enabled, totals_enabled,
-            totals_line_milli, home_odds_milli, draw_odds_milli,
+            handicap_enabled, draw_no_bet_enabled, totals_line_milli,
+            handicap_line_milli, home_odds_milli, draw_odds_milli,
             away_odds_milli, home_or_draw_odds_milli, home_or_away_odds_milli,
             draw_or_away_odds_milli, over_odds_milli, under_odds_milli,
+            handicap_home_odds_milli, handicap_away_odds_milli,
+            draw_no_bet_home_odds_milli, draw_no_bet_away_odds_milli,
             source, external_id, ai_managed,
             live_home_goals, live_away_goals, live_minute, live_period,
             live_updated_at, closed_at)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                 $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26,
+                 $27, $28, $29, $30, $31, $32, $33, $34, $35)
          returning *`,
         [
           id,
+          fields.sport,
           fields.homeTeam,
           fields.awayTeam,
           fields.competition,
@@ -5844,7 +6053,10 @@ class PostgresStore {
           fields.markets.matchResult,
           fields.markets.doubleChance,
           fields.markets.totals,
+          fields.markets.handicap,
+          fields.markets.drawNoBet,
           fields.markets.totalsLineMilli,
+          fields.markets.handicapLineMilli ?? null,
           odds.home,
           odds.draw,
           odds.away,
@@ -5853,6 +6065,10 @@ class PostgresStore {
           odds.drawOrAway,
           odds.over,
           odds.under,
+          odds.handicapHome,
+          odds.handicapAway,
+          odds.drawNoBetHome,
+          odds.drawNoBetAway,
           source,
           externalId,
           input.aiManaged !== false,
@@ -5888,7 +6104,10 @@ class PostgresStore {
       if (match.status === 'cancelled') {
         throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
       }
-      const live = football.normalizeLiveState(input, { now: Date.now() });
+      const live = football.normalizeLiveState(input, {
+        now: Date.now(),
+        sport: match.sport,
+      });
       const updated = await client.query(
         `update football_matches
             set status = 'live',
@@ -5948,15 +6167,22 @@ class PostgresStore {
                 match_result_enabled = $6,
                 double_chance_enabled = $7,
                 totals_enabled = $8,
-                totals_line_milli = $9,
-                home_odds_milli = $10,
-                draw_odds_milli = $11,
-                away_odds_milli = $12,
-                home_or_draw_odds_milli = $13,
-                home_or_away_odds_milli = $14,
-                draw_or_away_odds_milli = $15,
-                over_odds_milli = $16,
-                under_odds_milli = $17,
+                handicap_enabled = $9,
+                draw_no_bet_enabled = $10,
+                totals_line_milli = $11,
+                handicap_line_milli = $12,
+                home_odds_milli = $13,
+                draw_odds_milli = $14,
+                away_odds_milli = $15,
+                home_or_draw_odds_milli = $16,
+                home_or_away_odds_milli = $17,
+                draw_or_away_odds_milli = $18,
+                over_odds_milli = $19,
+                under_odds_milli = $20,
+                handicap_home_odds_milli = $21,
+                handicap_away_odds_milli = $22,
+                draw_no_bet_home_odds_milli = $23,
+                draw_no_bet_away_odds_milli = $24,
                 updated_at = now()
           where id = $1
           returning *`,
@@ -5969,7 +6195,10 @@ class PostgresStore {
           fields.markets.matchResult,
           fields.markets.doubleChance,
           fields.markets.totals,
+          fields.markets.handicap,
+          fields.markets.drawNoBet,
           fields.markets.totalsLineMilli,
+          fields.markets.handicapLineMilli ?? null,
           odds.home,
           odds.draw,
           odds.away,
@@ -5978,6 +6207,10 @@ class PostgresStore {
           odds.drawOrAway,
           odds.over,
           odds.under,
+          odds.handicapHome,
+          odds.handicapAway,
+          odds.drawNoBetHome,
+          odds.drawNoBetAway,
         ],
       );
       return this._mapFootballMatch(updated.rows[0]);
@@ -5992,33 +6225,40 @@ class PostgresStore {
     return result.rowCount ? this._mapFootballMatch(result.rows[0]) : null;
   }
 
-  async listFootballMatches({ status = null, limit = 50 } = {}) {
+  async listFootballMatches({ status = null, limit = 50, sport = null } = {}) {
     const filter = status && status !== 'all' ? String(status) : null;
-    let where = '';
-    let order = 'starts_at desc';
+    const sportFilter =
+      sport && sport !== 'all' ? football.normalizeSport(sport) : null;
+    const clauses = [];
     const params = [];
+    let order = 'starts_at desc';
+    if (sportFilter) {
+      params.push(sportFilter);
+      clauses.push(`sport = $${params.length}`);
+    }
     if (filter === 'upcoming') {
-      where = `where status in ('open', 'closed')`;
+      clauses.push(`status in ('open', 'closed')`);
       order = 'starts_at asc';
     } else if (
       filter === 'open' ||
       filter === 'closed' ||
       filter === 'live'
     ) {
-      where = 'where status = $1';
       params.push(filter);
+      clauses.push(`status = $${params.length}`);
       order = 'starts_at asc';
     } else if (filter === 'settled') {
-      where = 'where status = $1';
       params.push(filter);
+      clauses.push(`status = $${params.length}`);
       order = 'settled_at desc, updated_at desc';
     } else if (filter === 'cancelled') {
-      where = 'where status = $1';
       params.push(filter);
+      clauses.push(`status = $${params.length}`);
       order = 'cancelled_at desc, updated_at desc';
     } else if (filter) {
       throw new ApiError('invalid_status', 'Filtre de statut inconnu');
     }
+    const where = clauses.length ? `where ${clauses.join(' and ')}` : '';
     params.push(clampLimit(limit, 50, 100));
     const result = await this.pool.query(
       `select * from football_matches ${where}
@@ -6142,11 +6382,14 @@ class PostgresStore {
             409,
           );
         }
-        const normalized = football.normalizeBetSelection(market, selection);
+        const normalized = football.normalizeBetSelection(market, selection, {
+          sport: match.sport,
+        });
         const marketCode = normalized.market;
         const selectionCode = normalized.selection;
+        const oddsKey = football.oddsKeyFor(marketCode, selectionCode);
         const oddsMilli = match.markets[marketCode]
-          ? match.markets.oddsMilli[selectionCode]
+          ? match.markets.oddsMilli[oddsKey]
           : null;
         if (oddsMilli == null) {
           throw new ApiError(
@@ -6176,8 +6419,11 @@ class PostgresStore {
            returning *`,
           [transactionId, userId, -stakeGNF, key],
         );
-        const lineMilli =
-          marketCode === 'totals' ? match.markets.totalsLineMilli : null;
+        const lineMilli = football.selectionLineMilliFor(
+          match.markets,
+          marketCode,
+          selectionCode,
+        );
         const inserted = await client.query(
           `insert into football_bets
              (id, match_id, user_id, market, selection, selection_label,
@@ -6287,8 +6533,12 @@ class PostgresStore {
               409,
             );
           }
-          const oddsMilli = match.markets[item.market]
-            ? match.markets.oddsMilli[item.selection]
+          const checked = football.normalizeBetSelection(item.market, item.selection, {
+            sport: match.sport,
+          });
+          const oddsKey = football.oddsKeyFor(checked.market, checked.selection);
+          const oddsMilli = match.markets[checked.market]
+            ? match.markets.oddsMilli[oddsKey]
             : null;
           if (oddsMilli == null) {
             throw new ApiError(
@@ -6296,16 +6546,23 @@ class PostgresStore {
               'Ce marché n’est pas proposé pour ce match',
             );
           }
-          const lineMilli =
-            item.market === 'totals' ? match.markets.totalsLineMilli : null;
+          const lineMilli = football.selectionLineMilliFor(
+            match.markets,
+            checked.market,
+            checked.selection,
+          );
           legs.push({
             id: newId('fbleg'),
             matchId: match.id,
             position,
-            market: item.market,
-            selection: item.selection,
+            market: checked.market,
+            selection: checked.selection,
             selectionLabel: football.selectionLabel(
-              { market: item.market, selection: item.selection, lineMilli },
+              {
+                market: checked.market,
+                selection: checked.selection,
+                lineMilli,
+              },
               match,
             ),
             oddsMilli,
@@ -6623,7 +6880,9 @@ class PostgresStore {
       if (match.status === 'cancelled') {
         throw new ApiError('match_cancelled', 'Ce match a été annulé', 409);
       }
-      const score = football.validateScore(homeGoals, awayGoals);
+      const score = football.validateScore(homeGoals, awayGoals, {
+        sport: match.sport,
+      });
       if (match.status === 'settled') {
         if (
           match.score &&
@@ -6637,28 +6896,43 @@ class PostgresStore {
           const all = allRes.rows.map((row) => this._mapFootballBet(row));
           const comboRes = await client.query(
             `select * from football_combo_bets
-              where settled_by_match_id = $1 and status in ('won', 'lost')`,
+              where settled_by_match_id = $1
+                and status in ('won', 'lost', 'refunded')`,
             [matchId],
           );
-          const comboWon = comboRes.rows
-            .map((row) => this._mapFootballComboBet(row))
-            .filter((bet) => bet.status === 'won');
-          const comboLost = comboRes.rows
-            .map((row) => this._mapFootballComboBet(row))
-            .filter((bet) => bet.status === 'lost');
-          const wonCount =
-            all.filter((bet) => bet.status === 'won').length + comboWon.length;
-          const lostCount =
-            all.filter((bet) => bet.status === 'lost').length + comboLost.length;
+          const combos = comboRes.rows.map((row) => this._mapFootballComboBet(row));
+          const comboWon = combos.filter((bet) => bet.status === 'won');
+          const comboLost = combos.filter((bet) => bet.status === 'lost');
+          const comboRefunded = combos.filter(
+            (bet) => bet.status === 'refunded',
+          );
+          const wonSingles = all.filter((bet) => bet.status === 'won');
+          const lostSingles = all.filter((bet) => bet.status === 'lost');
+          const refundedSingles = all.filter(
+            (bet) => bet.status === 'refunded',
+          );
+          const wonCount = wonSingles.length + comboWon.length;
+          const lostCount = lostSingles.length + comboLost.length;
+          const refundedCount =
+            refundedSingles.length + comboRefunded.length;
+          const voidedRes = await client.query(
+            `select count(distinct combo_bet_id) as total
+               from football_combo_legs
+              where match_id = $1 and status = 'void'`,
+            [matchId],
+          );
           return {
             match,
             settledBets: wonCount + lostCount,
             wonBets: wonCount,
             lostBets: lostCount,
+            refundedBets: refundedCount,
+            refundedGNF:
+              refundedSingles.reduce((sum, bet) => sum + bet.payoutGNF, 0) +
+              comboRefunded.reduce((sum, bet) => sum + bet.payoutGNF, 0),
+            voidedComboLegs: Number(voidedRes.rows[0]?.total ?? 0),
             totalPayoutGNF:
-              all
-                .filter((bet) => bet.status === 'won')
-                .reduce((sum, bet) => sum + bet.payoutGNF, 0) +
+              wonSingles.reduce((sum, bet) => sum + bet.payoutGNF, 0) +
               comboWon.reduce((sum, bet) => sum + bet.payoutGNF, 0),
             duplicated: true,
           };
@@ -6678,10 +6952,13 @@ class PostgresStore {
       );
       let wonBets = 0;
       let lostBets = 0;
+      let refundedBets = 0;
+      let refundedGNF = 0;
       let totalPayoutGNF = 0;
       for (const row of pendingRes.rows) {
         const bet = this._mapFootballBet(row);
-        if (football.selectionWins(bet, score)) {
+        const outcome = football.selectionOutcome(bet, score);
+        if (outcome === 'won') {
           const payout = football.footballPayoutGNF(bet.stakeGNF, bet.oddsMilli);
           const balance = await this._lockWallet(client, bet.userId);
           const balanceAfterGNF = balance + payout;
@@ -6713,6 +6990,39 @@ class PostgresStore {
           );
           wonBets += 1;
           totalPayoutGNF += payout;
+        } else if (outcome === 'void') {
+          // Push (handicap ou total sur la ligne) ou nul sur un pari remis à
+          // zéro : la mise est remboursée, le pari est clos en « refunded ».
+          const balance = await this._lockWallet(client, bet.userId);
+          const balanceAfterGNF = balance + bet.stakeGNF;
+          await client.query(
+            `update wallets
+                set balance_gnf = balance_gnf + $1::bigint, updated_at = now()
+              where user_id = $2`,
+            [bet.stakeGNF, bet.userId],
+          );
+          const refundTransactionId = newId('tx');
+          await client.query(
+            `insert into transactions
+               (id, user_id, kind, amount_gnf, status, reference,
+                idempotency_key, settled_at)
+             values ($1, $2, 'football_bet', $3::bigint, 'completed',
+                     'football', $4, now())`,
+            [refundTransactionId, bet.userId, bet.stakeGNF, `${bet.id}:refund`],
+          );
+          await client.query(
+            `update football_bets
+                set status = 'refunded',
+                    payout_gnf = stake_gnf,
+                    net_gnf = 0,
+                    balance_after_gnf = $2::bigint,
+                    payout_transaction_id = $3,
+                    settled_at = now()
+              where id = $1`,
+            [bet.id, balanceAfterGNF, refundTransactionId],
+          );
+          refundedBets += 1;
+          refundedGNF += bet.stakeGNF;
         } else {
           await client.query(
             `update football_bets
@@ -6738,7 +7048,7 @@ class PostgresStore {
       );
       for (const legRow of comboLegRes.rows) {
         const leg = this._mapFootballComboLeg(legRow);
-        const legStatus = football.selectionWins(leg, score) ? 'won' : 'lost';
+        const legStatus = football.selectionOutcome(leg, score);
         const comboOutcome = await this._resolveFootballComboLeg(client, {
           comboId: leg.comboBetId,
           matchId,
@@ -6751,8 +7061,17 @@ class PostgresStore {
         } else if (comboOutcome.outcome === 'won') {
           wonBets += 1;
           totalPayoutGNF += comboOutcome.payoutGNF;
+        } else if (comboOutcome.outcome === 'refunded') {
+          refundedBets += 1;
+          refundedGNF += comboOutcome.payoutGNF;
         }
       }
+      const voidedRes = await client.query(
+        `select count(distinct combo_bet_id) as total
+           from football_combo_legs
+          where match_id = $1 and status = 'void'`,
+        [matchId],
+      );
 
       const updated = await client.query(
         `update football_matches
@@ -6770,6 +7089,9 @@ class PostgresStore {
         settledBets: wonBets + lostBets,
         wonBets,
         lostBets,
+        refundedBets,
+        refundedGNF,
+        voidedComboLegs: Number(voidedRes.rows[0]?.total ?? 0),
         totalPayoutGNF,
         duplicated: false,
       };

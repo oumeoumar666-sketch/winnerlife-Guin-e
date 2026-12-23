@@ -262,16 +262,20 @@ create index if not exists admin_audit_action_idx
 create index if not exists admin_audit_target_idx
   on admin_audit_log (target_type, target_id, created_at desc);
 
--- Paris sportifs football : matchs et cotes saisis manuellement par
--- l'administration ou importés par le service IA autonome (source publique
--- ESPN, `source` + `external_id`). Les marchés sont activables par match
--- (1X2, double chance, total de buts) ; cotes et ligne de buts sont figées
--- sur chaque pari au moment de la mise. Les cotes sont stockées en millièmes
--- entiers (1,85 → 1850) pour des gains sans flottant. Le score « live »
--- (score courant, minute, période) est indicatif : seuls le score final et
--- le statut réglé déterminent les gains.
+-- Paris sportifs : matchs et cotes saisis manuellement par l'administration
+-- ou importés par le service IA autonome (source publique ESPN, `source` +
+-- `external_id`). `sport` vaut football (défaut), basketball ou
+-- american_football. Les marchés sont activables par match : 1X2 (deux
+-- issues sans nul en basket / football américain), double chance et remis à
+-- zéro (football), handicap (ligne signée du point de vue du domicile) et
+-- total de buts ou de points. Cotes, lignes et libellés sont figés sur chaque
+-- pari au moment de la mise. Les cotes sont stockées en millièmes entiers
+-- (1,85 → 1850) pour des gains sans flottant. Le score « live » (score
+-- courant, minute, période) est indicatif : seuls le score final et le statut
+-- réglé déterminent les gains.
 create table if not exists football_matches (
   id                      text primary key,
+  sport                   text not null default 'football',
   home_team               text not null,
   away_team               text not null,
   competition             text,
@@ -280,7 +284,10 @@ create table if not exists football_matches (
   match_result_enabled    boolean not null default true,
   double_chance_enabled   boolean not null default true,
   totals_enabled          boolean not null default true,
+  handicap_enabled        boolean not null default false,
+  draw_no_bet_enabled     boolean not null default false,
   totals_line_milli       int not null default 2500,
+  handicap_line_milli     int,
   home_odds_milli         int,
   draw_odds_milli         int,
   away_odds_milli         int,
@@ -289,6 +296,10 @@ create table if not exists football_matches (
   draw_or_away_odds_milli int,
   over_odds_milli         int,
   under_odds_milli        int,
+  handicap_home_odds_milli int,
+  handicap_away_odds_milli int,
+  draw_no_bet_home_odds_milli int,
+  draw_no_bet_away_odds_milli int,
   home_goals              int,
   away_goals              int,
   cancel_reason           text,
@@ -317,6 +328,17 @@ alter table football_matches add column if not exists live_away_goals int;
 alter table football_matches add column if not exists live_minute int;
 alter table football_matches add column if not exists live_period text;
 alter table football_matches add column if not exists live_updated_at timestamptz;
+alter table football_matches
+  add column if not exists sport text not null default 'football';
+alter table football_matches
+  add column if not exists handicap_enabled boolean not null default false;
+alter table football_matches
+  add column if not exists draw_no_bet_enabled boolean not null default false;
+alter table football_matches add column if not exists handicap_line_milli int;
+alter table football_matches add column if not exists handicap_home_odds_milli int;
+alter table football_matches add column if not exists handicap_away_odds_milli int;
+alter table football_matches add column if not exists draw_no_bet_home_odds_milli int;
+alter table football_matches add column if not exists draw_no_bet_away_odds_milli int;
 
 create index if not exists football_matches_status_idx
   on football_matches (status, starts_at);
@@ -330,7 +352,7 @@ create table if not exists football_bets (
   id                    text primary key,
   match_id              text not null references football_matches(id) on delete cascade,
   user_id               text not null references users(id) on delete cascade,
-  market                text not null, -- matchResult | doubleChance | totals
+  market                text not null, -- matchResult | doubleChance | totals | handicap | drawNoBet
   selection             text not null,
   selection_label       text not null,
   odds_milli            int not null check (odds_milli >= 1010),
@@ -391,7 +413,7 @@ create table if not exists football_combo_legs (
   combo_bet_id    text not null references football_combo_bets(id) on delete cascade,
   match_id        text not null references football_matches(id) on delete cascade,
   position        int not null,
-  market          text not null, -- matchResult | doubleChance | totals
+  market          text not null, -- matchResult | doubleChance | totals | handicap | drawNoBet
   selection       text not null,
   selection_label text not null,
   odds_milli      int not null check (odds_milli >= 1010),
