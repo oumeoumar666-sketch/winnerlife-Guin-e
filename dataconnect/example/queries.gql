@@ -1,0 +1,138 @@
+mutation CreateLeague($data: League_Data!) @auth(level: USER) {
+  league_insert(data: $data)
+}
+
+mutation UpdateLeague($id: UUID!, $data: League_Data!) @auth(level: USER) {
+  league_update(id: $id, data: $data)
+}
+
+mutation DeleteLeague($id: UUID!) @auth(level: USER) {
+  league_delete(id: $id)
+}
+
+query GetLeague($id: UUID!) @auth(level: PUBLIC, insecureReason: "Leagues are public spaces") {
+  league(id: $id) {
+    name
+    description
+    creator {
+      username
+    }
+  }
+}
+
+query ListLeagues @auth(level: PUBLIC, insecureReason: "Leagues are public spaces") {
+  leagues(limit: 20) {
+    name
+    category
+  }
+}
+
+mutation CreateLeagueMember($data: LeagueMember_Data!) @auth(level: USER) {
+  leagueMember_insert(data: $data)
+}
+
+mutation UpdateLeagueMember($key: LeagueMember_Key!, $data: LeagueMember_Data!) @auth(level: USER) {
+  leagueMember_update(key: $key, data: $data)
+}
+
+mutation DeleteLeagueMember($key: LeagueMember_Key!) @auth(level: USER) {
+  leagueMember_delete(key: $key)
+}
+
+query GetLeagueMember($key: LeagueMember_Key!) @auth(level: USER) {
+  leagueMember(key: $key) {
+    joinedAt
+    currentRank
+  }
+}
+
+query ListLeagueMembers @auth(level: PUBLIC, insecureReason: "League rankings are public") {
+  leagueMembers {
+    currentRank
+    user {
+      username
+    }
+  }
+}
+
+mutation CreateUser($data: User_Data!) @auth(level: USER) {
+  user_insert(data: $data)
+}
+
+mutation UpdateUser($data: User_Data!) @auth(level: USER) {
+  user_update(key: {id_expr: "auth.uid"}, data: $data)
+}
+
+mutation DeleteUser @auth(level: USER) {
+  user_delete(key: {id_expr: "auth.uid"})
+}
+
+query GetUser @auth(level: USER) {
+  user(key: {id_expr: "auth.uid"}) {
+    username
+    email
+    totalPoints
+  }
+}
+
+query ListUsers @auth(level: PUBLIC, insecureReason: "Leaderboards are public") {
+  users(orderBy: [{totalPoints: DESC}], limit: 10) {
+    username
+    totalPoints
+  }
+}
+
+mutation CreateVictory($data: Victory_Data!) @auth(level: USER) {
+  victory_insert(data: $data)
+}
+
+mutation UpdateVictory($id: UUID!, $data: Victory_Data!) @auth(level: USER) {
+  victory_update(id: $id, data: $data)
+}
+
+mutation DeleteVictory($id: UUID!) @auth(level: USER) {
+  victory_delete(id: $id)
+}
+
+query GetVictory($id: UUID!) @auth(level: PUBLIC, insecureReason: "Victory types are public") {
+  victory(id: $id) {
+    title
+    description
+  }
+}
+
+query ListVictories @auth(level: PUBLIC, insecureReason: "Victory types are public") {
+  victories {
+    title
+    frequency
+  }
+}
+
+mutation CreateWinLog($data: WinLog_Data!) @auth(level: USER) {
+  winLog_insert(data: $data)
+}
+
+mutation UpdateWinLog($id: UUID!, $data: WinLog_Data!) @auth(level: USER) {
+  winLog_update(id: $id, data: $data)
+}
+
+mutation DeleteWinLog($id: UUID!) @auth(level: USER) {
+  winLog_delete(id: $id)
+}
+
+query GetWinLog($id: UUID!) @auth(level: USER) {
+  winLog(id: $id) {
+    pointsEarned
+    comment
+    timestamp
+  }
+}
+
+query ListWinLogs @auth(level: USER) {
+  winLogs(where: {userId: {eq_expr: "auth.uid"}}) {
+    pointsEarned
+    victory {
+      title
+    }
+  }
+}

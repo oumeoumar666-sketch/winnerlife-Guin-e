@@ -1,0 +1,27 @@
+mutation CreateSeedData @transaction {
+  user_insertMany(data: [
+    { username: "alice_dev", email: "alice@example.com", totalPoints: 150 },
+    { username: "bob_coder", email: "bob@example.com", totalPoints: 200 },
+    { username: "charlie_test", email: "charlie@example.com", totalPoints: 50 }
+  ])
+  league_insertMany(data: [
+    { name: "Global League", description: "World competition", entryFee: 10.5 },
+    { name: "Local Hackers", description: "Weekly coding", entryFee: 0.0 },
+    { name: "Pro Gamers", description: "Ranked matches", entryFee: 50.0 }
+  ])
+  victory_insertMany(data: [
+    { title: "First Commit", frequency: "Daily", description: "Complete a commit", userId_expr: "request.auth.uid" },
+    { title: "Bug Hunter", frequency: "Weekly", description: "Squash 5 bugs", userId_expr: "request.auth.uid" },
+    { title: "Top Contributor", frequency: "Monthly", description: "PR leader", userId_expr: "request.auth.uid" }
+  ])
+  leagueMember_insertMany(data: [
+    { userId_expr: "request.auth.uid", leagueId_expr: "uuidV4()", currentRank: 1, joinedAt_expr: "request.time" },
+    { userId_expr: "request.auth.uid", leagueId_expr: "uuidV4()", currentRank: 5, joinedAt_expr: "request.time" },
+    { userId_expr: "request.auth.uid", leagueId_expr: "uuidV4()", currentRank: 12, joinedAt_expr: "request.time" }
+  ])
+  winLog_insertMany(data: [
+    { userId_expr: "request.auth.uid", victoryId_expr: "uuidV4()", pointsEarned: 10, timestamp_expr: "request.time", comment: "Great job!" },
+    { userId_expr: "request.auth.uid", victoryId_expr: "uuidV4()", pointsEarned: 20, timestamp_expr: "request.time", comment: "Keep it up" },
+    { userId_expr: "request.auth.uid", victoryId_expr: "uuidV4()", pointsEarned: 5, timestamp_expr: "request.time", comment: "Warmup round" }
+  ])
+}

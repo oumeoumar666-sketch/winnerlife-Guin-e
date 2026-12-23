@@ -1,0 +1,39 @@
+type User @table {
+  username: String!
+  email: String!
+  avatarUrl: String
+  bio: String
+  totalPoints: Int
+}
+
+type Victory @table {
+  title: String!
+  frequency: String!
+  user: User!
+  description: String
+  targetEndDate: Date
+}
+
+type League @table {
+  name: String!
+  description: String!
+  entryFee: Float
+  category: String
+  creator: User
+}
+
+type LeagueMember @table(key: ["user", "league"]) {
+  user: User!
+  league: League!
+  joinedAt: Timestamp!
+  currentRank: Int
+}
+
+type WinLog @table {
+  victory: Victory!
+  user: User!
+  timestamp: Timestamp!
+  pointsEarned: Int!
+  proofImageUrl: String
+  comment: String
+}
