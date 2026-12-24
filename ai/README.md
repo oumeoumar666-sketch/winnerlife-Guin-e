@@ -1,9 +1,10 @@
 # IA autonome WinnerLife
 
-Service Python séparé qui gère automatiquement les matchs de football réels
-suivis par WinnerLife : création des matchs à venir avec leurs cotes, clôture
-des paris au coup d'envoi, import des matchs déjà en direct, score/minute en
-direct, règlement en fin de match et annulation des matchs reportés ou annulés.
+Service Python séparé qui gère automatiquement les matchs réels suivis par
+WinnerLife (football, basketball et football américain) : création des matchs
+à venir avec leurs cotes, clôture des paris au coup d'envoi, import des
+matchs déjà en direct, score/minute en direct, règlement en fin de match et
+annulation des matchs reportés ou annulés.
 
 Il fonctionne en tâche de fond (pendant que l'utilisateur dort ou est en
 classe) et s'administre depuis **Gestion WinnerLife** (écran « IA autonome »).
@@ -11,11 +12,11 @@ classe) et s'administre depuis **Gestion WinnerLife** (écran « IA autonome »)
 ## Principes
 
 - **Source réelle sans clé payante** : API publique ESPN
-  (`https://site.api.espn.com/apis/site/v2/sports/soccer/{ligue}/scoreboard`),
-  avec User-Agent navigateur (obligatoire, 403 sinon). Seules les huit
-  compétitions de l'onglet Compétition sont suivies : `eng.1` (Premier
-  League), `fra.1` (Ligue 1), `ger.1` (Bundesliga), `esp.1` (LaLiga),
-  `ita.1` (Serie A), `uefa.champions`, `uefa.europa`, `uefa.europa.conf`.
+  (`https://site.api.espn.com/apis/site/v2/sports/<sport>/<ligue>/scoreboard`),
+  avec User-Agent navigateur (obligatoire, 403 sinon). Compétitions suivies :
+  huit ligues de football (`eng.1`, `fra.1`, `ger.1`, `esp.1`, `ita.1`,
+  `uefa.champions`, `uefa.europa`, `uefa.europa.conf`), la NBA (`nba`,
+  basket) et la NFL (`nfl`, football américain).
 - **Le backend reste l'autorité** : l'IA ne modifie jamais directement les
   soldes, cotes figées, mises ou gains. Elle appelle les routes
   `/api/admin/football/matches/*` du backend Node avec
@@ -24,10 +25,14 @@ classe) et s'administre depuis **Gestion WinnerLife** (écran « IA autonome »)
   `football.match.live`, `football.match.close`, `football.match.settle`,
   `football.match.cancel`).
 - **Cotes** : les cotes américaines ESPN (`moneyLine`, `+110`, `-120`) sont
-  converties en cotes décimales. La double chance est dérivée des trois cotes
-  1X2 (probabilités implicites) avec une marge configurable. Un match n'est
-  créé que si les cotes 1X2 sont complètes, dans les bornes configurées et
-  avec une marge (overround) sous le plafond.
+  converties en cotes décimales. Au football, la double chance et le match nul
+  remboursé sont dérivés des trois cotes 1X2 avec une marge configurable ;
+  l'handicap et les totaux viennent de `pointSpread` / `overUnder` quand ils
+  sont complets. En NBA/NFL, le résultat est à deux issues et les marchés
+  handicap (spread) et total (points) suivent les mêmes règles. ESPN ne
+  fournit pas de marché « les deux équipes marquent » : il n'est pas inventé.
+  Un match n'est créé que si les cotes requises sont complètes, dans les
+  bornes configurées et avec une marge (overround) sous le plafond.
 - **Règlement** : en prolongations ou tirs au but (ESPN `period > 2` ou
   mention AET/Pens), le score des 90 minutes est reconstitué avec les deux
   premières `linescores`. Si elles manquent, l'IA ne règle pas et signale
@@ -80,7 +85,7 @@ Les matchs saisis manuellement (`aiManaged: false`) ne sont jamais touchés.
 | `min_odds` / `max_odds` | `1.10` / `30.0` | Bornes des cotes source acceptées |
 | `odds_margin_percent` | `6.0` | Marge appliquée à la double chance dérivée |
 | `max_overround` | `1.35` | Somme max des probabilités implicites 1X2 de la source |
-| `leagues` | les 8 | Compétitions suivies |
+| `leagues` | les 10 | Compétitions suivies (8 football + NBA + NFL) |
 
 Les plafonds de mise, cotes des paris joueur et gains restent appliqués par le
 backend. Toute modification de réglage, pause, reprise, scan manuel et chaque
@@ -132,7 +137,18 @@ machine. Déployer `ai/` comme **second service Web Render** (le blueprint
   - `BACKEND_URL=https://<backend>.onrender.com` (sans `/api`) ;
   - `AI_DB_PATH=/var/data/ai.sqlite3` avec un disque persistant monté sur
     `/var/data` (sinon la base SQLite est perdue à chaque redéploiement) ;
-  - `AI_DISABLE_SCHEDULER=0`.
+  - `AI_DISABLE_SCHEDULER=0` ;
+  - `AI_PREMATCH_WINDOW_HOURS=168` et
+    `AI_LEAGUES=eng.1,fra.1,ger.1,esp.1,ita.1,uefa.champions,uefa.europa,uefa.europa.conf,nba,nfl`
+    (valeurs initiales ; la configuration déjà enregistrée dans SQLite reste
+    prioritaire).
+
+Après un redéploiement avec un disque persistant existant, ouvrir
+**Gestion WinnerLife → IA autonome** et vérifier que la **Fenêtre à venir**
+est à **168 h** et que les compétitions **NBA** et **NFL** sont bien cochées
+(les anciennes configurations SQLite ne contiennent que les 8 ligues de
+football). ESPN ne garantit pas des cotes chaque jour pour NBA/NFL : les
+matchs sans cotes complètes sont ignorés jusqu'au cycle suivant.
 
 Côté backend Render, définir `AI_SERVICE_URL=https://winnerlife-ai.onrender.com`
 (ou l'URL réelle du service IA) et le même `AI_SERVICE_TOKEN`, puis
